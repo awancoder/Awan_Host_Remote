@@ -17,7 +17,6 @@ use gpui_kit::component::{
     spinner::Spinner,
     table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
     tag::Tag,
-    toolbar::Toolbar,
 };
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::StyledExt;
@@ -114,8 +113,73 @@ enum ImportTask {
     UploadFile { remote: String, local: std::path::PathBuf },
 }
 
+/// Derived responsive breakpoints for the current window width so every view
+/// adapts cleanly when the desktop window is shrunk.
+#[derive(Clone, Copy)]
+struct LayoutMetrics {
+    viewport_w: f32,
+    content_w: f32,
+    compact_sidebar: bool,
+}
+
+impl LayoutMetrics {
+    fn from_window(viewport_w: f32, sidebar_collapsed: bool) -> Self {
+        let viewport_w = viewport_w.max(160.0);
+        let compact_sidebar = viewport_w < 780.0;
+        let sidebar_w = if compact_sidebar || sidebar_collapsed {
+            0.0
+        } else if viewport_w < 1040.0 {
+            216.0
+        } else {
+            244.0
+        };
+        let content_w = (viewport_w - sidebar_w).max(160.0);
+        Self { viewport_w, content_w, compact_sidebar }
+    }
+
+    fn sidebar_px(self) -> Pixels {
+        if self.viewport_w < 1040.0 { px(216.) } else { px(244.) }
+    }
+
+    fn is_very_narrow(self) -> bool { self.viewport_w < 540.0 }
+
+    fn is_narrow_stack(self) -> bool { self.content_w < 480.0 }
+
+    fn is_ultra_narrow(self) -> bool { self.content_w < 340.0 }
+
+    fn hide_pill_ip(self) -> bool { self.viewport_w < 640.0 }
+
+    fn show_active_pill(self) -> bool { self.viewport_w >= 360.0 }
+
+    fn page_pad(self) -> Pixels {
+        if self.content_w < 340.0 { px(10.) } else if self.content_w < 520.0 { px(12.) } else { px(18.) }
+    }
+
+    fn summary_metric_cols(self) -> usize {
+        if self.content_w >= 720.0 { 3 } else if self.content_w >= 460.0 { 2 } else { 1 }
+    }
+
+    fn summary_two_col(self) -> bool { self.content_w >= 680.0 }
+
+    fn disk_card_mode(self) -> bool { self.content_w < 540.0 }
+
+    fn stacked_kv(self) -> bool { self.content_w < 380.0 }
+
+    fn split_stacked(self) -> bool { self.content_w < 680.0 }
+}
+
 pub struct AwanApp {
     page: Page,
+    /// Cached viewport width from the latest render pass so subviews can
+    /// compute responsive breakpoints without threading `Window` everywhere.
+    viewport_width: f32,
+    /// Slide-over sidebar drawer state when the window is in compact mode.
+    sidebar_drawer_open: bool,
+    /// Manual collapse toggle for the desktop sidebar.
+    sidebar_collapsed: bool,
+    /// Secondary side-pane toggle (Explorer / Caddy sites / DB tree) when a
+    /// split-pane view is rendered in narrow mode.
+    narrow_pane_open: bool,
     /// UI display language. Covers every string this file renders; backend
     /// status/error text (ssh.rs, host_store.rs, packages.rs, live.rs,
     /// remote_file.rs, remote_directory.rs, terminal.rs) is not yet routed
@@ -187,6 +251,21 @@ pub struct AwanApp {
     firewall_engine: String,
     firewall_port: Entity<InputState>,
     firewall_udp: bool,
+
+    caddy_raw_mode: bool,
+    caddy_filename: Entity<InputState>,
+    caddy_domains: Entity<InputState>,
+    caddy_site_mode: crate::caddy::SiteMode,
+    caddy_upstream: Entity<InputState>,
+    caddy_root_path: Entity<InputState>,
+    caddy_spa_fallback: bool,
+    caddy_redirect_target: Entity<InputState>,
+    caddy_redirect_permanent: bool,
+    caddy_encode: bool,
+    caddy_tls_mode: crate::caddy::TlsMode,
+    caddy_tls_email: Entity<InputState>,
+    caddy_raw_text: Entity<gpui_kit::component::input::EditorState>,
+    caddy_original_text: String,
 
     package_search: Entity<InputState>,
     /// 0 = install catalog, 1 = all installed packages.
@@ -285,7 +364,7 @@ pub struct AwanApp {
     docker_volume_input: Entity<InputState>,
     /// Docker page tab: 0 = containers, 1 = images, 2 = volumes.
     docker_tab: u8,
-    docker_output_scroll: ScrollHandle,
+    docker_output_editor: Entity<gpui_kit::component::input::EditorState>,
     /// Last `docker::State::revision` scrolled to, so new output keeps the
     /// log pinned to the bottom without re-scrolling on every frame.
     docker_seen_revision: u64,
@@ -330,12 +409,18 @@ impl AwanApp {
             }
         }).detach();
 
-        let lang = Language::load_saved().unwrap_or_else(Language::detect_system);
+        let lang = Language::load_saved().unwrap_or(Language::English);
+        i18n::set_current(lang);
         let t = i18n::strings(lang);
         gpui_kit::component::Theme::set_scrollbar_mode(ScrollbarMode::Hover, cx);
 
         Self {
-            page: Page::Hosts, lang, hosts: Vec::new(), active: None, notice: None,
+            page: Page::Hosts,
+            viewport_width: 1280.0,
+            sidebar_drawer_open: false,
+            sidebar_collapsed: false,
+            narrow_pane_open: false,
+            lang, hosts: Vec::new(), active: None, notice: None,
             sessions: std::collections::HashMap::new(), empty_session: Session::default(),
             host_store, host_store_message: None, sidebar_expanded: std::collections::HashSet::new(), live_auto_refresh: false,
             connecting_focus: None,
@@ -358,6 +443,21 @@ impl AwanApp {
             firewall_engine: "ufw".into(),
             firewall_port: cx.new(|cx| InputState::new(window, cx).placeholder(t.db_field_port)),
             firewall_udp: false,
+
+            caddy_raw_mode: false,
+            caddy_filename: cx.new(|cx| InputState::new(window, cx).placeholder("app.example.com.caddy")),
+            caddy_domains: cx.new(|cx| InputState::new(window, cx).placeholder("example.com, www.example.com")),
+            caddy_site_mode: crate::caddy::SiteMode::ReverseProxy,
+            caddy_upstream: cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1:8080").default_value("127.0.0.1:8080")),
+            caddy_root_path: cx.new(|cx| InputState::new(window, cx).placeholder("/var/www/html").default_value("/var/www/html")),
+            caddy_spa_fallback: false,
+            caddy_redirect_target: cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com")),
+            caddy_redirect_permanent: true,
+            caddy_encode: true,
+            caddy_tls_mode: crate::caddy::TlsMode::Auto,
+            caddy_tls_email: cx.new(|cx| InputState::new(window, cx).placeholder("admin@example.com")),
+            caddy_raw_text: cx.new(|cx| gpui_kit::component::input::EditorState::new(window, cx).language("plaintext").indent_guides(true)),
+            caddy_original_text: String::new(),
             package_search: cx.new(|cx| InputState::new(window, cx).placeholder(t.tools_search_placeholder)),
             package_tab: 0,
             package_list_scroll: UniformListScrollHandle::new(),
@@ -415,7 +515,7 @@ impl AwanApp {
             docker_pull_input: cx.new(|cx| InputState::new(window, cx).placeholder("nginx:alpine")),
             docker_volume_input: cx.new(|cx| InputState::new(window, cx).placeholder("app_data")),
             docker_tab: 0,
-            docker_output_scroll: ScrollHandle::new(),
+            docker_output_editor: cx.new(|cx| gpui_kit::component::input::EditorState::new(window, cx).language("plaintext")),
             docker_seen_revision: 0,
             docker_sort: 0,
             db_grid: cx.new(|cx| TableState::new(DbGrid::default(), window, cx).sortable(true).col_movable(false).cell_selectable(true)),
@@ -429,6 +529,15 @@ impl AwanApp {
     }
 
     fn t(&self) -> &'static i18n::Strings { i18n::strings(self.lang) }
+
+    fn layout(&self) -> LayoutMetrics {
+        LayoutMetrics::from_window(self.viewport_width, self.sidebar_collapsed)
+    }
+
+    fn navigate_to(&mut self, page: Page) {
+        self.page = page;
+        self.sidebar_drawer_open = false;
+    }
 
     fn active_address(&self) -> Option<String> { self.active_host().map(|host| host.address.clone()) }
 
@@ -471,6 +580,12 @@ impl AwanApp {
         self.page = page;
         self.notice = None;
         self.sidebar_expanded.insert(index);
+        self.narrow_pane_open = match page {
+            Page::Editor => self.editor_path.is_empty(),
+            Page::Caddy => self.terminal().caddy.selected_file.is_none(),
+            Page::DbBrowser => self.terminal().db_browser.selected.is_none(),
+            _ => false,
+        };
         self.poll_live_page(cx);
         let _ = (window, cx);
     }
@@ -766,6 +881,7 @@ impl AwanApp {
                             let fs_result = session.terminal.fs_result.take();
                             let git_result = session.terminal.git_result.take();
                             let docker_result = session.terminal.docker_result.take();
+                            let caddy_result = session.terminal.caddy_result.take();
                             // `session`'s borrow of `app.sessions` must have
                             // ended (last use above) before this, since the
                             // rest of this closure needs `&mut app` as a whole
@@ -796,7 +912,17 @@ impl AwanApp {
                                     app.handle_docker_result(result, window, cx);
                                 }
                             }
+                            if let Some(result) = caddy_result {
+                                if app.active_address().as_deref() == Some(address.as_str()) {
+                                    app.handle_caddy_result(result, window, cx);
+                                }
+                            }
                             if became_connected {
+                                if let Some(session) = app.sessions.get_mut(&address) {
+                                    if session.terminal.caddy.status.is_none() && !session.terminal.caddy.busy {
+                                        let _ = session.terminal.request_caddy(crate::caddy::Request::List);
+                                    }
+                                }
                                 if app.connecting_focus.as_deref() == Some(address.as_str()) {
                                     app.connecting_focus = None;
                                     if let Some(index) = app.hosts.iter().position(|host| host.address == address) {
@@ -995,24 +1121,28 @@ impl AwanApp {
         cx.notify();
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&self, drawer_mode: bool, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let t = self.t();
         let lang = self.lang;
+        let theme = cx.theme();
+        let (border, muted, blue, cyan, green, red) = (
+            theme.border,
+            theme.muted_foreground,
+            theme.blue,
+            theme.cyan,
+            theme.green,
+            theme.red,
+        );
         let host_menu = SidebarMenu::new().child(
             SidebarMenuItem::new(t.sidebar_manage_hosts)
-                .icon(IconName::Settings)
+                .icon(Lucide::Server)
                 .active(self.page == Page::Hosts)
-                .on_click(cx.listener(|this, _, _, cx| { this.page = Page::Hosts; cx.notify(); })),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.navigate_to(Page::Hosts);
+                    cx.notify();
+                })),
         );
 
-        // Every connected host appears here, not just the one being viewed -
-        // connecting to a second host does not close the first (see
-        // `Session`/`start_session`), so both stay listed until each is
-        // explicitly disconnected. A host that's still connecting (or that
-        // failed) does not get its workspace pages revealed yet - showing
-        // them before the session is actually up made a stalled or failed
-        // connection look like a live, fully-loaded one; progress for that
-        // case is visible on the Hosts page's own row instead.
         let mut menu = SidebarMenu::new();
         let mut any_live = false;
         for (index, host) in self.hosts.iter().enumerate() {
@@ -1023,44 +1153,46 @@ impl AwanApp {
             let is_expanded = self.sidebar_expanded.contains(&index);
             menu = menu.child(
                 SidebarMenuItem::new(host.name.clone())
-                    .icon(IconName::HardDrive)
-                    .active(is_active)
-                    // Only expands/collapses this host's page list - it does
-                    // not switch which host's page is being viewed, so the
-                    // user can look at (or close) the menu for any number of
-                    // hosts at once without navigating away from whichever
-                    // one is currently on screen.
+                    .icon(Icon::new(Lucide::HardDrive).text_color(if is_active { blue } else { green }))
+                    .active(is_active && !is_expanded)
+                    .suffix(move |_, _| {
+                        h_flex().gap_1p5().items_center().flex_shrink_0()
+                            .child(div().size(px(7.)).rounded_full().bg(green))
+                            .child(Icon::new(if is_expanded { Lucide::ChevronDown } else { Lucide::ChevronRight }).xsmall().text_color(muted))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.sidebar_expanded.insert(index) { this.sidebar_expanded.remove(&index); }
                         cx.notify();
                     })),
             );
             if is_expanded {
-                // `Hosts` manages the host list itself (add/delete), not a
-                // per-host page, so it does not belong nested under a
-                // connected host.
-                for page in Page::ALL.into_iter().filter(|page| *page != Page::Hosts) {
+                let caddy_installed = session.terminal.is_caddy_installed();
+                for page in Page::ALL.into_iter().filter(|page| *page != Page::Hosts && (*page != Page::Caddy || caddy_installed)) {
+                    let item_active = is_active && (self.page == page || (page == Page::Docker && matches!(self.page, Page::DbBrowser | Page::Stalwart)));
+                    let accent = page_accent(page, cx);
                     menu = menu.child(
                         SidebarMenuItem::new(page.title(lang))
-                            .pl(px(20.))
-                            // The Database Browser and Stalwart Setup are reached from Docker, so Docker stays highlighted.
-                            .active(is_active && (self.page == page || (page == Page::Docker && matches!(self.page, Page::DbBrowser | Page::Stalwart))))
-                            .on_click(cx.listener(move |this, _, window, cx| { this.switch_to(index, page, window, cx); cx.notify(); })),
+                            .pl(px(18.))
+                            .icon(Icon::new(page_icon(page)).text_color(if item_active { accent } else { muted }))
+                            .active(item_active)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.switch_to(index, page, window, cx);
+                                this.sidebar_drawer_open = false;
+                                cx.notify();
+                            })),
                     );
                 }
             }
         }
         if !any_live {
-            menu = menu.child(SidebarMenuItem::new(t.sidebar_no_server));
+            menu = menu.child(SidebarMenuItem::new(t.sidebar_no_server).disable(true));
         }
 
-        // A hand-made toggle rather than gpui-component's `Switch`, whose
-        // off state is always the theme's grey: here off is red, on green.
-        let auto_refresh_color = if self.live_auto_refresh { cx.theme().green } else { cx.theme().red };
-        let auto_refresh_toggle = h_flex().flex_none().w(px(34.)).h(px(18.)).p(px(2.)).rounded(px(9.))
+        let auto_refresh_color = if self.live_auto_refresh { green } else { red };
+        let auto_refresh_toggle = h_flex().flex_none().w(px(36.)).h(px(20.)).p(px(2.)).rounded_full()
             .bg(auto_refresh_color)
             .when(self.live_auto_refresh, |track| track.justify_end())
-            .child(div().size(px(14.)).rounded(px(7.)).bg(white()));
+            .child(div().size(px(16.)).rounded_full().bg(white()).shadow_xs());
         let auto_refresh_row = h_flex().id("sidebar-auto-refresh").w_full().gap_2().items_center().justify_between().cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.live_auto_refresh = !this.live_auto_refresh;
@@ -1069,27 +1201,84 @@ impl AwanApp {
                 }
                 cx.notify();
             }))
-            .child(div().text_xs().font_semibold().text_color(auto_refresh_color)
-                .child(if self.live_auto_refresh { t.live_auto_refresh_on } else { t.live_auto_refresh_off }))
+            .child(
+                h_flex().gap_1p5().items_center().min_w_0()
+                    .child(div().size(px(7.)).rounded_full().bg(auto_refresh_color).flex_shrink_0())
+                    .child(div().text_xs().font_semibold().text_color(auto_refresh_color).truncate()
+                        .child(if self.live_auto_refresh { t.live_auto_refresh_on } else { t.live_auto_refresh_off })),
+            )
             .child(auto_refresh_toggle);
 
+        let brand_badge = div()
+            .size(px(34.))
+            .flex_none()
+            .rounded(px(10.))
+            .bg(linear_gradient(135., linear_color_stop(blue, 0.), linear_color_stop(cyan, 1.)))
+            .shadow_xs()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Icon::new(Lucide::Server).small().text_color(white()));
+
+        let close_or_collapse = if drawer_mode {
+            Button::new("sidebar-drawer-close").xsmall().ghost().icon(Lucide::X)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_drawer_open = false;
+                    cx.notify();
+                }))
+        } else {
+            Button::new("sidebar-collapse-btn").xsmall().ghost().icon(Lucide::PanelLeftClose)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_collapsed = true;
+                    cx.notify();
+                }))
+        };
+
         let sidebar = Sidebar::new("sidebar")
-            .w(px(220.))
+            .w(width)
             .header(
-                v_flex().gap_1()
-                    .child(SidebarHeader::new().child(div().font_bold().child(t.app_tagline)))
-                    .child(div().px_2().pb_1().child(auto_refresh_row)),
+                v_flex().gap_2p5().pb_1()
+                    .child(
+                        SidebarHeader::new().child(
+                            h_flex().w_full().gap_2p5().items_center().justify_between()
+                                .child(
+                                    h_flex().flex_1().min_w_0().gap_2p5().items_center()
+                                        .child(brand_badge)
+                                        .child(
+                                            v_flex().gap_0().min_w_0()
+                                                .child(div().text_sm().font_bold().truncate().child(t.app_tagline))
+                                                .child(div().text_xs().text_color(muted).truncate().child("SSH Server Manager")),
+                                        ),
+                                )
+                                .child(close_or_collapse),
+                        ),
+                    )
+                    .child(
+                        div().mx_2().px_2p5().py_2().rounded(px(10.))
+                            .border_1().border_color(auto_refresh_color.opacity(0.28))
+                            .bg(auto_refresh_color.opacity(0.08))
+                            .child(auto_refresh_row),
+                    ),
             )
             .child(SidebarGroup::new("").child(host_menu))
             .child(SidebarGroup::new(t.sidebar_workspace_label).child(menu))
             .footer(
-                h_flex().w_full().justify_end().p_2().child(
-                    Button::new("sidebar-settings").small().ghost()
-                        .icon(IconName::Settings)
-                        .tooltip(t.sidebar_settings_tooltip)
-                        .selected(matches!(self.page, Page::Settings | Page::About))
-                        .on_click(cx.listener(|this, _, _, cx| { this.page = Page::Settings; cx.notify(); })),
-                ),
+                h_flex().w_full().p_2().gap_1().items_center().border_t_1().border_color(border)
+                    .child(
+                        Button::new("sidebar-settings").small().ghost().flex_1().justify_start()
+                            .icon(IconName::Settings)
+                            .label(t.sidebar_settings_tooltip)
+                            .selected(matches!(self.page, Page::Settings | Page::About))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate_to(Page::Settings);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div().px_1p5().py_0p5().rounded(px(6.)).bg(theme.muted.opacity(0.6))
+                            .text_xs().text_color(muted)
+                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    ),
             );
 
         sidebar.into_any_element()
@@ -1103,9 +1292,10 @@ impl AwanApp {
             // another scroll container would fight that, not help it.
             Page::Terminal => self.render_terminal(window, cx),
             Page::Editor => self.render_editor(window, cx),
+            Page::Caddy => self.render_caddy(cx),
             // The container list scrolls on its own above a docked output
             // panel that stays visible while an action runs.
-            Page::Docker => self.render_docker(cx),
+            Page::Docker => self.render_docker(window, cx),
             // Tree on the left and a virtualized data table on the right,
             // each scrolling on its own.
             Page::DbBrowser => self.render_db_browser(cx),
@@ -1124,7 +1314,7 @@ impl AwanApp {
                     Page::Settings => self.render_settings(cx),
                     Page::About => self.render_about(cx),
                     Page::Stalwart => self.render_stalwart(cx),
-                    Page::Terminal | Page::Editor | Page::Docker | Page::DbBrowser => unreachable!(),
+                    Page::Terminal | Page::Editor | Page::Caddy | Page::Docker | Page::DbBrowser => unreachable!(),
                 };
                 div().flex_1().min_h_0().size_full().overflow_y_scrollbar().child(content).into_any_element()
             }
@@ -1139,22 +1329,25 @@ impl AwanApp {
         let t = self.t();
         let connected = self.terminal().connected;
         let can_reload = connected && self.terminal().live.busy.is_none() && !self.terminal().update_running;
-        let mut row = h_flex().gap_3().items_center().flex_wrap()
-            .child(div().text_xs().font_bold().text_color(if connected { cx.theme().green } else { cx.theme().muted_foreground })
-                .child(if connected { t.live_badge } else { t.offline_badge }))
-            .child(Button::new("reload-live").small().label(t.live_reload)
+        let badge_color = if connected { cx.theme().green } else { cx.theme().muted_foreground };
+        let badge = status_pill(badge_color, if connected { t.live_badge } else { t.offline_badge }, true);
+        let mut row = h_flex().w_full().min_w_0().gap_2p5().items_center().flex_wrap()
+            .child(badge)
+            .child(Button::new("reload-live").small().outline().icon(Lucide::RefreshCw).label(t.live_reload)
                 .disabled(!can_reload)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.terminal_mut().request_live(crate::live::Request::new(kind));
                     cx.notify();
                 })));
-        let mut status = v_flex().gap_1();
+        let mut status = h_flex().gap_2().items_center().min_w_0();
         if !connected {
-            status = status.child(div().text_color(cx.theme().muted_foreground).child(t.live_offline_hint));
+            status = status.child(div().text_xs().text_color(cx.theme().muted_foreground).child(t.live_offline_hint));
         } else if self.terminal().live.busy == Some(kind) {
-            status = status.child(div().text_color(cx.theme().muted_foreground).child(t.live_reading));
+            status = status
+                .child(Spinner::new().small().color(cx.theme().blue))
+                .child(div().text_xs().text_color(cx.theme().muted_foreground).child(t.live_reading));
         } else if let Some(error) = &self.terminal().live.errors[kind.index()] {
-            status = status.child(div().text_color(cx.theme().red).child(error.clone()));
+            status = status.child(div().text_xs().text_color(cx.theme().red).child(error.clone()));
         }
         row = row.child(status);
         row.into_any_element()
@@ -1175,8 +1368,9 @@ impl AwanApp {
             }
         };
 
-        // Theme: a small picture of the app in each theme, picked by clicking it.
-        let mut themes = h_flex().w_full().gap_3().flex_wrap();
+        let layout = self.layout();
+        let stack_themes = layout.content_w < 500.0;
+        let mut theme_cards: Vec<AnyElement> = Vec::new();
         for (index, (option, label, desc, icon)) in [
             (ThemeMode::Light, t.settings_theme_light, t.settings_theme_light_desc, Lucide::Sun),
             (ThemeMode::Dark, t.settings_theme_dark, t.settings_theme_dark_desc, Lucide::Moon),
@@ -1185,33 +1379,40 @@ impl AwanApp {
             let hex = |value: u32| -> Hsla { rgb(value).into() };
             let (bg, side, line) = if option == ThemeMode::Dark { (hex(0x18181B), hex(0x27272A), hex(0x3F3F46)) } else { (hex(0xFFFFFF), hex(0xF4F4F5), hex(0xE4E4E7)) };
             let bar = |width: f32, height: f32, color: Hsla| div().w(px(width)).h(px(height)).flex_none().rounded(px(height / 2.)).bg(color);
-            let preview = h_flex().w_full().h(px(96.)).rounded(px(8.)).overflow_hidden().border_1().border_color(line).bg(bg)
-                .child(v_flex().w(px(46.)).h_full().p(px(7.)).gap(px(6.)).bg(side)
-                    .child(bar(24., 6., blue))
-                    .child(bar(32., 4., line)).child(bar(28., 4., line)).child(bar(20., 4., line)))
-                .child(v_flex().flex_1().p(px(9.)).gap(px(7.))
-                    .child(bar(70., 6., line))
-                    .child(h_flex().gap(px(6.))
-                        .child(v_flex().flex_1().h(px(30.)).p(px(5.)).gap(px(4.)).rounded(px(5.)).border_1().border_color(line)
-                            .child(bar(20., 4., green)).child(bar(34., 4., line)))
-                        .child(v_flex().flex_1().h(px(30.)).p(px(5.)).gap(px(4.)).rounded(px(5.)).border_1().border_color(line)
-                            .child(bar(20., 4., blue)).child(bar(28., 4., line))))
-                    .child(bar(90., 4., line)));
-            themes = themes.child(
-                v_flex().id(("settings-theme", index)).flex_1().min_w(px(220.)).max_w(px(320.)).p_2().gap_2()
-                    .rounded(px(12.)).border_2().border_color(if selected { primary } else { border })
-                    .when(selected, |tile| tile.bg(primary.opacity(0.04)))
-                    .cursor_pointer().hover(move |style| style.bg(hover))
-                    .on_click(cx.listener(move |_, _, window, cx| { Theme::change(option, Some(window), cx); cx.notify(); }))
-                    .child(preview)
-                    .child(h_flex().px_1().gap_2().items_center()
-                        .child(Icon::new(icon).small().text_color(muted))
-                        .child(v_flex().flex_1().min_w_0()
-                            .child(div().text_sm().font_semibold().child(label))
-                            .child(div().text_xs().text_color(muted).child(desc)))
-                        .child(check(selected))),
-            );
+            let preview = h_flex().w_full().h(px(88.)).rounded(px(8.)).overflow_hidden().border_1().border_color(line).bg(bg)
+                .child(v_flex().w(px(42.)).h_full().p(px(6.)).gap(px(5.)).bg(side)
+                    .child(bar(22., 6., blue))
+                    .child(bar(28., 4., line)).child(bar(24., 4., line)).child(bar(18., 4., line)))
+                .child(v_flex().flex_1().min_w_0().p(px(8.)).gap(px(6.))
+                    .child(bar(56., 6., line))
+                    .child(h_flex().gap(px(5.))
+                        .child(v_flex().flex_1().min_w_0().h(px(28.)).p(px(4.)).gap(px(4.)).rounded(px(5.)).border_1().border_color(line)
+                            .child(bar(18., 4., green)).child(bar(28., 4., line)))
+                        .child(v_flex().flex_1().min_w_0().h(px(28.)).p(px(4.)).gap(px(4.)).rounded(px(5.)).border_1().border_color(line)
+                            .child(bar(18., 4., blue)).child(bar(24., 4., line))))
+                    .child(bar(72., 4., line)));
+            let card = v_flex().id(("settings-theme", index))
+                .when(stack_themes, |el| el.w_full().min_w_0())
+                .when(!stack_themes, |el| el.flex_1().min_w_0().max_w(px(320.)))
+                .p_2().gap_2()
+                .rounded(px(12.)).border_2().border_color(if selected { primary } else { border })
+                .bg(if selected { primary.opacity(0.05) } else { theme.background })
+                .cursor_pointer().hover(move |style| style.bg(hover))
+                .on_click(cx.listener(move |_, _, window, cx| { Theme::change(option, Some(window), cx); cx.notify(); }))
+                .child(preview)
+                .child(h_flex().w_full().min_w_0().px_1().gap_2().items_center()
+                    .child(Icon::new(icon).small().text_color(muted).flex_shrink_0())
+                    .child(v_flex().flex_1().min_w_0()
+                        .child(div().text_sm().font_semibold().truncate().child(label))
+                        .child(div().text_xs().text_color(muted).child(desc)))
+                    .child(check(selected)));
+            theme_cards.push(card.into_any_element());
         }
+        let themes: AnyElement = if stack_themes {
+            v_flex().w_full().min_w_0().gap_3().children(theme_cards).into_any_element()
+        } else {
+            h_flex().w_full().min_w_0().gap_3().children(theme_cards).into_any_element()
+        };
 
         // Language: one row per language in a single card.
         let mut languages = v_flex().w_full().max_w(px(652.)).rounded(px(12.)).border_1().border_color(border).overflow_hidden();
@@ -1244,24 +1445,24 @@ impl AwanApp {
             .on_click(|_, _, cx| cx.open_url("https://apps.awandigitals.com"))
             .child(icon_tile(Lucide::LayoutGrid, cyan, 32.))
             .child(v_flex().flex_1().min_w_0()
-                .child(h_flex().gap_2().items_center()
+                .child(h_flex().gap_2().items_center().flex_wrap()
                     .child(div().text_sm().font_medium().child("Awan Apps"))
                     .child(Tag::secondary().small().child("apps.awandigitals.com")))
                 .child(div().text_xs().text_color(muted).child(t.settings_awan_apps_desc)))
-            .child(Icon::new(Lucide::ExternalLink).small().text_color(muted));
+            .child(Icon::new(Lucide::ExternalLink).small().text_color(muted).flex_shrink_0());
 
-        let contribute = h_flex().id("settings-contribute").w_full().max_w(px(652.)).gap_3().items_center().px_4().py_3()
-            .rounded(px(12.)).border_1().border_color(border)
+        let contribute = h_flex().id("settings-contribute").w_full().max_w(px(652.)).gap_3().items_center().px_3p5().py_3()
+            .rounded(px(12.)).border_1().border_color(border).bg(theme.background)
             .cursor_pointer().hover(move |style| style.bg(hover))
             .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("https://contribute.awandigitals.com").build(window, cx))
             .on_click(|_, _, cx| cx.open_url("https://contribute.awandigitals.com"))
             .child(icon_tile(Lucide::Heart, red, 32.))
             .child(v_flex().flex_1().min_w_0()
-                .child(h_flex().gap_2().items_center()
+                .child(h_flex().gap_2().items_center().flex_wrap()
                     .child(div().text_sm().font_medium().child("Contribute"))
                     .child(Tag::secondary().small().child("contribute.awandigitals.com")))
                 .child(div().text_xs().text_color(muted).child(t.settings_contribute_desc)))
-            .child(Icon::new(Lucide::ExternalLink).small().text_color(muted));
+            .child(Icon::new(Lucide::ExternalLink).small().text_color(muted).flex_shrink_0());
 
         let about = h_flex().id("settings-about").w_full().max_w(px(652.)).gap_3().items_center().px_4().py_3()
             .rounded(px(12.)).border_1().border_color(border)
@@ -1278,8 +1479,9 @@ impl AwanApp {
             .child(contribute)
             .child(about);
 
-        h_flex().w_full().justify_center().child(
-            v_flex().w_full().max_w(px(860.)).p_6().gap_8()
+        let pad = self.layout().page_pad();
+        h_flex().w_full().min_w_0().justify_center().child(
+            v_flex().w_full().min_w_0().max_w(px(860.)).p(pad).gap_6()
                 .child(settings_section(Lucide::Palette, primary, t.settings_appearance_heading, t.settings_appearance_desc, muted, themes))
                 .child(settings_section(Lucide::Languages, blue, t.settings_language_heading, t.settings_language_desc, muted, languages))
                 .child(settings_section(Lucide::Info, green, t.settings_info_heading, t.settings_info_desc, muted, info_items)),
@@ -1294,19 +1496,33 @@ impl AwanApp {
         let version = env!("CARGO_PKG_VERSION");
         let pill = |text: String| div().px_2().py_0p5().rounded_full().bg(white().opacity(0.2)).text_xs().font_medium().text_color(white()).child(text);
 
-        let hero = h_flex().w_full().gap_5().items_center().p_6().rounded(px(16.))
-            .bg(linear_gradient(135., linear_color_stop(blue, 0.), linear_color_stop(cyan, 1.)))
-            .child(div().size(px(76.)).flex_none().rounded(px(20.)).bg(white().opacity(0.18)).border_1().border_color(white().opacity(0.35))
-                .flex().items_center().justify_center()
-                .child(Icon::new(Lucide::Cloud).size(px(42.)).text_color(white())))
-            .child(v_flex().flex_1().min_w_0().gap_1()
-                .child(div().text_2xl().font_bold().text_color(white()).child("Awan Host Manager"))
-                .child(div().text_sm().text_color(white().opacity(0.9)).child(t.settings_about_text))
-                .child(h_flex().pt_1().gap_2().flex_wrap()
-                    .child(pill(i18n::about_version(self.lang, version)))
-                    .child(pill(format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH)))));
+        let layout = self.layout();
+        let pad = layout.page_pad();
+        let hero_icon = div().size(px(68.)).flex_none().rounded(px(18.)).bg(white().opacity(0.18)).border_1().border_color(white().opacity(0.35))
+            .flex().items_center().justify_center()
+            .child(Icon::new(Lucide::Cloud).size(px(38.)).text_color(white()));
+        let hero_text = v_flex().flex_1().min_w_0().gap_1()
+            .child(div().text_2xl().font_bold().text_color(white()).child("Awan Host Manager"))
+            .child(div().text_sm().text_color(white().opacity(0.9)).child(t.settings_about_text))
+            .child(h_flex().pt_1().gap_2().flex_wrap()
+                .child(pill(i18n::about_version(self.lang, version)))
+                .child(pill(format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH))));
+        let hero = if layout.is_very_narrow() {
+            v_flex().w_full().min_w_0().gap_4().p_5().rounded(px(16.))
+                .bg(linear_gradient(135., linear_color_stop(blue, 0.), linear_color_stop(cyan, 1.)))
+                .child(hero_icon)
+                .child(hero_text)
+                .into_any_element()
+        } else {
+            h_flex().w_full().min_w_0().gap_5().items_center().p_6().rounded(px(16.))
+                .bg(linear_gradient(135., linear_color_stop(blue, 0.), linear_color_stop(cyan, 1.)))
+                .child(hero_icon)
+                .child(hero_text)
+                .into_any_element()
+        };
 
-        let mut features = h_flex().w_full().gap_3().flex_wrap();
+        let stack_features = layout.content_w < 540.0;
+        let mut feature_cards: Vec<AnyElement> = Vec::new();
         for (icon, color, title, desc) in [
             (Lucide::Gauge, green, "Summary", t.about_feature_summary),
             (Lucide::SquareTerminal, blue, "Terminal", t.about_feature_terminal),
@@ -1315,14 +1531,23 @@ impl AwanApp {
             (Lucide::Shield, red, "Firewall", t.about_feature_firewall),
             (Lucide::Package, primary, "Applications", t.about_feature_apps),
         ] {
-            features = features.child(
-                v_flex().flex_1().min_w(px(240.)).p_4().gap_2().rounded(px(12.)).border_1().border_color(border).bg(background)
+            feature_cards.push(
+                v_flex()
+                    .when(stack_features, |el| el.w_full().min_w_0())
+                    .when(!stack_features, |el| el.flex_1().min_w(px(230.)))
+                    .p_4().gap_2().rounded(px(12.)).border_1().border_color(border).bg(background)
                     .child(h_flex().gap_2().items_center()
                         .child(icon_tile(icon, color, 30.))
                         .child(div().text_sm().font_semibold().child(title)))
-                    .child(div().text_xs().text_color(muted).child(desc)),
+                    .child(div().text_xs().text_color(muted).child(desc))
+                    .into_any_element(),
             );
         }
+        let features: AnyElement = if stack_features {
+            v_flex().w_full().min_w_0().gap_2p5().children(feature_cards).into_any_element()
+        } else {
+            h_flex().w_full().min_w_0().gap_3().flex_wrap().children(feature_cards).into_any_element()
+        };
 
         let mut security = v_flex().w_full().rounded(px(12.)).border_1().border_color(border).overflow_hidden();
         for (index, (icon, text)) in [
@@ -1343,8 +1568,8 @@ impl AwanApp {
             stack = stack.child(Tag::secondary().child(name));
         }
 
-        h_flex().w_full().justify_center().child(
-            v_flex().w_full().max_w(px(860.)).p_6().gap_6()
+        h_flex().w_full().min_w_0().justify_center().child(
+            v_flex().w_full().min_w_0().max_w(px(860.)).p(pad).gap_6()
                 .child(
                     h_flex().w_full().items_center().justify_between()
                         .child(Button::new("about-back").small().ghost().icon(Lucide::ChevronLeft).label(t.about_back)
@@ -1370,101 +1595,209 @@ impl AwanApp {
 
     fn render_hosts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.t();
-        let mut list = v_flex().gap_2();
+        let layout = self.layout();
+        let pad = layout.page_pad();
+        let theme = cx.theme();
+        let (muted, green, yellow, red, blue, cyan) = (
+            theme.muted_foreground,
+            theme.green,
+            theme.yellow,
+            theme.red,
+            theme.blue,
+            theme.cyan,
+        );
+        let mut list = v_flex().w_full().min_w_0().gap_3();
         if self.hosts.is_empty() {
             list = list.child(
-                div().p_4().rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
-                    .child(t.hosts_empty),
+                surface_card(cx).p_8().gap_3().items_center().justify_center()
+                    .child(icon_tile(Lucide::Server, cyan, 44.))
+                    .child(div().text_sm().font_semibold().text_center().child(t.hosts_empty))
+                    .child(Button::new("add-host-empty").primary().small().icon(IconName::Plus).label(t.add_new_host)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_add_host_dialog(window, cx)))),
             );
         }
         for index in 0..self.hosts.len() {
             let host = self.hosts[index].clone();
             let session = self.sessions.get(&host.address);
+            let connected = session.is_some_and(|s| s.terminal.connected);
             let live = session.is_some_and(|s| s.terminal.connected || s.terminal.busy());
-            // Connecting now stays on this page instead of jumping straight
-            // into the (not-yet-live) workspace, so this row is the only
-            // place that progress or a failure is visible - show it here.
             let connecting = session.filter(|s| s.terminal.busy() && !s.terminal.connected).map(|s| s.terminal.status.clone());
             let error = session.filter(|s| !s.terminal.busy() && !s.terminal.connected).and_then(|s| s.terminal.error.clone());
-            // While a saved profile is being rewritten (or deleted), its row
-            // waits so a connect can't read the profile mid-change.
             let store_busy = host.saved && self.host_store.busy;
-            let mut info = v_flex().flex_1().gap_1()
-                .child(div().font_bold().child(host.name.clone()))
-                .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                    .child(format!("{}@{}:{}", host.user, host.address, host.port)))
-                .child(div().text_xs().text_color(if host.saved { cx.theme().green } else { cx.theme().yellow })
-                    .child(if host.saved { t.hosts_login_saved } else { t.hosts_login_not_saved }));
-            if let Some(status) = connecting {
-                info = info.child(div().text_xs().text_color(cx.theme().yellow).child(status));
+            let accent = if connected { green } else if live { yellow } else if host.saved { blue } else { cyan };
+
+            let mut info = v_flex().flex_1().min_w_0().gap_1()
+                .child(
+                    h_flex().gap_2().items_center().flex_wrap()
+                        .child(div().text_base().font_bold().truncate().child(host.name.clone()))
+                        .when(connected, |row| row.child(status_pill(green, t.live_badge, true)))
+                        .when(!connected, |row| row.child(status_pill(
+                            if host.saved { green } else { yellow },
+                            if host.saved { t.hosts_login_saved } else { t.hosts_login_not_saved },
+                            false,
+                        ))),
+                )
+                .child(
+                    h_flex().gap_2().items_center().flex_wrap()
+                        .child(
+                            div().px_2().py_0p5().rounded(px(6.)).bg(cx.theme().muted.opacity(0.55))
+                                .text_xs().font_family("monospace").text_color(muted).truncate()
+                                .child(format!("{}@{}:{}", host.user, host.address, host.port)),
+                        )
+                        .child(Tag::secondary().small().child(if host.key_auth { "SSH Key" } else { "Password" })),
+                );
+            if let Some(status) = &connecting {
+                info = info.child(
+                    h_flex().gap_1p5().items_center().pt_0p5()
+                        .child(Spinner::new().small().color(yellow))
+                        .child(div().text_xs().text_color(yellow).child(status.clone())),
+                );
             }
-            if let Some(error) = error {
-                info = info.child(div().text_xs().text_color(cx.theme().red).child(error));
+            if let Some(err) = &error {
+                info = info.child(div().pt_0p5().child(notice_row(Lucide::TriangleAlert, red, px(8.), err.clone())));
             }
-            let mut row = h_flex().gap_3().items_center().p_3().rounded(cx.theme().radius)
-                .border_1().border_color(cx.theme().border)
-                .child(info);
-            // Connected (or connecting): only Disconnect. Editing or deleting
-            // a host with a live session would pull it out from under it.
+
+            let mut actions = h_flex().gap_2().items_center().flex_wrap().flex_shrink_0();
             if live {
-                row = row.child(solid_danger(Button::new(("host-connect", index)).small()).label(t.terminal_disconnect)
+                actions = actions.child(solid_danger(Button::new(("host-connect", index)).small()).label(t.terminal_disconnect)
                     .on_click(cx.listener({
                         let address = host.address.clone();
                         move |this, _, _, cx| { this.disconnect_host(&address); cx.notify(); }
                     })));
             } else {
-                row = row
-                    .child(Button::new(("host-connect", index)).small().label(if host.saved { t.hosts_connect } else { t.hosts_fill_login })
+                actions = actions
+                    .child(Button::new(("host-connect", index)).small().primary().label(if host.saved { t.hosts_connect } else { t.hosts_fill_login })
                         .disabled(store_busy)
                         .on_click(cx.listener(move |this, _, window, cx| this.select_host(index, window, cx))))
-                    .child(Button::new(("host-edit", index)).small().label(t.hosts_edit)
+                    .child(Button::new(("host-edit", index)).small().outline().label(t.hosts_edit)
                         .disabled(store_busy)
                         .on_click(cx.listener(move |this, _, window, cx| this.open_edit_host_dialog(index, window, cx))))
                     .child(solid_danger(Button::new(("host-delete", index)).small()).label(t.hosts_delete)
                         .disabled(store_busy)
                         .on_click(cx.listener(move |this, _, window, cx| this.confirm_delete_host(index, window, cx))));
             }
-            list = list.child(row);
+
+            let card_body = if layout.is_ultra_narrow() {
+                v_flex().w_full().min_w_0().gap_2p5().p_3()
+                    .child(
+                        h_flex().w_full().min_w_0().gap_2().items_center()
+                            .child(icon_tile(Lucide::Server, accent, 30.))
+                            .child(div().flex_1().min_w_0().text_sm().font_bold().truncate().child(host.name.clone())),
+                    )
+                    .child(
+                        v_flex().w_full().min_w_0().gap_1p5()
+                            .child(h_flex().gap_1p5().flex_wrap()
+                                .when(connected, |row| row.child(status_pill(green, t.live_badge, true)))
+                                .when(!connected, |row| row.child(status_pill(
+                                    if host.saved { green } else { yellow },
+                                    if host.saved { t.hosts_login_saved } else { t.hosts_login_not_saved },
+                                    false,
+                                )))
+                                .child(Tag::secondary().small().child(if host.key_auth { "SSH Key" } else { "Password" })))
+                            .child(
+                                div().w_full().px_2().py_1().rounded(px(6.)).bg(cx.theme().muted.opacity(0.55))
+                                    .text_xs().font_family("monospace").text_color(muted).truncate()
+                                    .child(format!("{}@{}:{}", host.user, host.address, host.port)),
+                            )
+                            .when_some(connecting.clone(), |col, status| {
+                                col.child(h_flex().gap_1p5().items_center()
+                                    .child(Spinner::new().small().color(yellow))
+                                    .child(div().flex_1().min_w_0().text_xs().text_color(yellow).child(status)))
+                            })
+                            .when_some(error.clone(), |col, err| {
+                                col.child(notice_row(Lucide::TriangleAlert, red, px(8.), err))
+                            }),
+                    )
+                    .child(actions)
+                    .into_any_element()
+            } else if layout.content_w < 540.0 {
+                v_flex().w_full().min_w_0().gap_3().p_3p5()
+                    .child(h_flex().w_full().min_w_0().gap_3().items_start()
+                        .child(icon_tile(Lucide::Server, accent, 38.))
+                        .child(info))
+                    .child(actions)
+                    .into_any_element()
+            } else {
+                h_flex().w_full().min_w_0().gap_3().items_center().p_3p5()
+                    .child(icon_tile(Lucide::Server, accent, 40.))
+                    .child(info)
+                    .child(actions)
+                    .into_any_element()
+            };
+
+            let card = surface_card(cx)
+                .when(connected, |card| card.border_color(green.opacity(0.35)))
+                .child(div().w_full().h(px(3.)).bg(linear_gradient(90., linear_color_stop(accent.opacity(0.8), 0.), linear_color_stop(accent.opacity(0.15), 1.))))
+                .child(card_body);
+            list = list.child(card);
         }
         let _ = (window,);
-        v_flex().w_full().p_4().gap_3()
-            .child(
-                h_flex().items_center().justify_between()
-                    .child(div().text_lg().child("Hosts"))
-                    .child(Button::new("add-host").primary().icon(IconName::Plus).label(t.add_new_host)
-                        .on_click(cx.listener(|this, _, window, cx| this.open_add_host_dialog(window, cx)))),
-            )
-            .child(div().text_color(cx.theme().muted_foreground).child(t.hosts_page_subtitle))
+        let add_btn = Button::new("add-host").primary().small().icon(IconName::Plus).label(t.add_new_host)
+            .on_click(cx.listener(|this, _, window, cx| this.open_add_host_dialog(window, cx)));
+        let page_header: AnyElement = if layout.is_narrow_stack() {
+            v_flex().w_full().min_w_0().gap_2p5()
+                .child(
+                    v_flex().w_full().min_w_0().gap_1()
+                        .child(div().text_lg().font_bold().child("Hosts"))
+                        .child(div().text_xs().text_color(muted).child(t.hosts_page_subtitle)),
+                )
+                .child(h_flex().w_full().child(add_btn))
+                .into_any_element()
+        } else {
+            h_flex().w_full().min_w_0().gap_3().items_center().justify_between()
+                .child(
+                    v_flex().flex_1().min_w_0().gap_0p5()
+                        .child(div().text_lg().font_bold().child("Hosts"))
+                        .child(div().text_xs().text_color(muted).child(t.hosts_page_subtitle)),
+                )
+                .child(add_btn)
+                .into_any_element()
+        };
+        v_flex().w_full().min_w_0().p(pad).gap_3p5()
+            .child(page_header)
             .child(list)
             .into_any_element()
     }
 
     fn render_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.t();
+        let pad = self.layout().page_pad();
         let Some(host) = self.active_host().cloned() else {
-            return v_flex().p_4().gap_2()
-                .child(t.terminal_choose_host_first)
-                .child(Button::new("go-hosts").label(t.terminal_open_hosts).on_click(cx.listener(|this, _, _, cx| { this.page = Page::Hosts; cx.notify(); })))
+            return v_flex().w_full().p(pad).gap_3()
+                .child(
+                    surface_card(cx).p_6().gap_3().items_center().justify_center()
+                        .child(icon_tile(Lucide::SquareTerminal, cx.theme().green, 40.))
+                        .child(div().text_sm().font_semibold().text_center().child(t.terminal_choose_host_first))
+                        .child(Button::new("go-hosts").small().primary().label(t.terminal_open_hosts)
+                            .on_click(cx.listener(|this, _, _, cx| { this.navigate_to(Page::Hosts); cx.notify(); }))),
+                )
                 .into_any_element();
         };
 
-        let mut content = v_flex().size_full().gap_3().p_4();
+        let connected = self.terminal().connected;
+        let status_color = if connected { cx.theme().green } else { cx.theme().yellow };
+        let mut content = v_flex().size_full().min_w_0().gap_3().p(pad);
         content = content.child(
-            h_flex().gap_3().items_center()
-                .child(div().child(format!("{}@{}:{}", host.user, host.address, host.port)))
-                .child(div().text_color(if self.terminal().connected { cx.theme().green } else { cx.theme().yellow }).child(self.terminal().status.clone()))
-                .when(self.terminal().busy(), |row| {
-                    row.child(Button::new("disconnect").small().label(t.terminal_disconnect).on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(address) = this.active_address() { this.disconnect_host(&address); }
-                        cx.notify();
-                    })))
-                }),
+            surface_card(cx).px_3p5().py_2p5().child(
+                h_flex().w_full().min_w_0().gap_2p5().items_center().justify_between().flex_wrap()
+                    .child(
+                        h_flex().gap_2().items_center().flex_wrap().min_w_0()
+                            .child(div().text_sm().font_family("monospace").font_semibold().truncate().child(format!("{}@{}:{}", host.user, host.address, host.port)))
+                            .child(status_pill(status_color, self.terminal().status.clone(), connected)),
+                    )
+                    .when(self.terminal().busy(), |row| {
+                        row.child(solid_danger(Button::new("disconnect").small()).label(t.terminal_disconnect).on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(address) = this.active_address() { this.disconnect_host(&address); }
+                            cx.notify();
+                        })))
+                    }),
+            ),
         );
 
         if !self.terminal().busy() {
-            let mut form = v_flex().gap_2();
+            let mut form = surface_card(cx).max_w(px(520.)).p_4().gap_3();
             if host.saved {
-                form = form.child(Button::new("connect-saved").label(t.terminal_connect_saved).on_click({
+                form = form.child(Button::new("connect-saved").small().primary().label(t.terminal_connect_saved).on_click({
                     let host = host.clone();
                     cx.listener(move |this, _, window, cx| this.start_session(&host, true, window, cx))
                 }));
@@ -1484,21 +1817,24 @@ impl AwanApp {
                         .on_change(cx.listener(|this, value, _, cx| { this.terminal_mut().remember_login = *value; cx.notify(); })),
                 );
             }
-            form = form.child(Button::new("connect").primary().label(t.terminal_connect).on_click({
+            form = form.child(h_flex().child(Button::new("connect").primary().small().label(t.terminal_connect).on_click({
                 let host = host.clone();
                 cx.listener(move |this, _, window, cx| this.start_session(&host, false, window, cx))
-            }));
+            })));
             content = content.child(form);
         }
 
         if let Some(error) = &self.terminal().error {
-            content = content.child(div().text_color(cx.theme().red).child(error.clone()));
+            content = content.child(notice_row(Lucide::TriangleAlert, cx.theme().red, px(8.), error.clone()));
         }
 
         if let Some(widget) = self.terminal_widget() {
-            content = content.child(div().flex_1().w_full().child(widget.clone()));
+            content = content.child(
+                div().flex_1().min_h_0().w_full().rounded(px(10.)).border_1().border_color(cx.theme().border).overflow_hidden()
+                    .child(widget.clone()),
+            );
         } else {
-            content = content.child(div().text_color(cx.theme().muted_foreground).child(t.terminal_no_shell_hint));
+            content = content.child(div().text_xs().text_color(cx.theme().muted_foreground).child(t.terminal_no_shell_hint));
         }
         let _ = window;
         content.into_any_element()
@@ -1507,26 +1843,40 @@ impl AwanApp {
     fn render_trust_prompt(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = self.t();
         let prompt = self.terminal().trust.as_ref()?;
-        let text = i18n::trust_new_host(self.lang, &prompt.host, &prompt.algorithm, &prompt.fingerprint);
+        let is_changed = prompt.changed_line.is_some();
+        let title = if is_changed { t.trust_changed_title } else { t.trust_title };
+        let text = match prompt.changed_line {
+            Some(line) => i18n::trust_changed_host(self.lang, &prompt.host, &prompt.algorithm, &prompt.fingerprint, line),
+            None => i18n::trust_new_host(self.lang, &prompt.host, &prompt.algorithm, &prompt.fingerprint),
+        };
         let background = cx.theme().background;
-        let radius = cx.theme().radius;
-        let border = cx.theme().border;
+        let border = if is_changed { cx.theme().danger } else { cx.theme().border };
+        let accent = if is_changed { cx.theme().red } else { cx.theme().blue };
+        let title_el = h_flex().gap_2p5().items_center()
+            .child(icon_tile(if is_changed { Lucide::TriangleAlert } else { Lucide::Shield }, accent, 32.))
+            .child(div().flex_1().min_w_0().font_bold().when(is_changed, |d| d.text_color(cx.theme().danger)).child(title));
+        let accept_btn = if is_changed {
+            solid_danger(Button::new("trust-yes").small()).label(t.trust_replace)
+        } else {
+            Button::new("trust-yes").small().primary().label(t.trust_accept)
+        }
+        .on_click(cx.listener(|this, _, _, cx| {
+            if let Some(prompt) = this.terminal_mut().trust.take() { let _ = prompt.answer.send(true); }
+            cx.notify();
+        }));
         Some(
-            div().absolute().inset_0().bg(gpui_kit::black().opacity(0.6)).flex().items_center().justify_center()
+            div().absolute().inset_0().p_4().bg(gpui_kit::black().opacity(0.6)).flex().items_center().justify_center()
                 .child(
-                    v_flex().gap_3().p_4().w(px(460.)).bg(background).rounded(radius)
+                    v_flex().gap_3().p_5().w_full().max_w(px(460.)).bg(background).rounded(px(14.)).shadow_lg()
                         .border_1().border_color(border)
-                        .child(div().font_bold().child(t.trust_title))
-                        .child(div().child(text))
-                        .child(h_flex().gap_2()
-                            .child(Button::new("trust-no").label(t.trust_reject).on_click(cx.listener(|this, _, _, cx| {
+                        .child(title_el)
+                        .child(div().text_sm().child(text))
+                        .child(h_flex().gap_2().justify_end().flex_wrap()
+                            .child(Button::new("trust-no").small().outline().label(t.trust_reject).on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(prompt) = this.terminal_mut().trust.take() { let _ = prompt.answer.send(false); }
                                 cx.notify();
                             })))
-                            .child(Button::new("trust-yes").primary().label(t.trust_accept).on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(prompt) = this.terminal_mut().trust.take() { let _ = prompt.answer.send(true); }
-                                cx.notify();
-                            })))),
+                            .child(accept_btn)),
                 )
                 .into_any_element(),
         )
@@ -1535,14 +1885,14 @@ impl AwanApp {
     /// Summary's CPU/RAM chart: the app's own 5 s samples for `Range::Live`,
     /// or sysstat's archive on the server for 24 h / 7 d / 30 d - with an
     /// Install/Enable sysstat action when the server has nothing recorded.
-    fn render_history_card(&self, muted: Hsla, radius: Pixels, border: Hsla, cpu_color: Hsla, can_manage: bool, cx: &Context<Self>) -> AnyElement {
+    fn render_history_card(&self, muted: Hsla, cpu_color: Hsla, can_manage: bool, layout: LayoutMetrics, cx: &Context<Self>) -> AnyElement {
         use crate::live::{Kind, Range, Request};
         let t = self.t();
         let lang = self.lang;
         let live = &self.terminal().live;
         let range = live.range;
         let memory_color = cx.theme().chart_2;
-        // Dates are shown in the server's zone for archive ranges (24 jam, 7 hari).
+        let border = cx.theme().border;
         let utc_offset = if range == Range::Live {
             None
         } else {
@@ -1551,14 +1901,17 @@ impl AwanApp {
                 .unwrap_or(0))
         };
 
-        let mut range_row = h_flex().gap_1().items_center();
+        let mut range_row = h_flex().gap_1().items_center().flex_wrap().p(px(2.)).rounded(px(8.))
+            .bg(cx.theme().muted.opacity(0.55)).border_1().border_color(border.opacity(0.6));
         for (index, option) in Range::ALL.into_iter().enumerate() {
             let label = match option {
                 Range::Live => t.summary_range_live,
                 Range::Day => t.summary_range_day,
                 Range::Week => t.summary_range_week,
             };
-            range_row = range_row.child(Button::new(("history-range", index)).small().label(label).selected(range == option)
+            let btn = Button::new(("history-range", index)).xsmall().label(label);
+            let btn = if range == option { btn.primary() } else { btn.ghost() };
+            range_row = range_row.child(btn
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let terminal = this.terminal_mut();
                     terminal.live.set_range(option);
@@ -1567,7 +1920,8 @@ impl AwanApp {
                 })));
         }
         if range != Range::Live {
-            range_row = range_row.child(Button::new("history-reload").small().ghost().label(t.live_reload)
+            range_row = range_row.child(Button::new("history-reload").xsmall().ghost().icon(Lucide::RefreshCw)
+                .tooltip(t.live_reload)
                 .disabled(live.busy == Some(Kind::History))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let terminal = this.terminal_mut();
@@ -1577,7 +1931,6 @@ impl AwanApp {
                 })));
         }
 
-        // (seconds ago, cpu %, memory %), oldest first, from either source.
         let points: Vec<(u64, f64, f64)> = if range == Range::Live {
             live.history.iter().map(|s| (s.at.elapsed().as_secs(), s.cpu, s.memory)).collect()
         } else {
@@ -1586,27 +1939,41 @@ impl AwanApp {
         };
         let latest = points.last().copied();
         let legend = |color: Hsla, name: &str, value: Option<f64>| {
-            h_flex().gap_1().items_center().text_xs()
-                .child(div().size(px(8.)).rounded_full().bg(color))
+            h_flex().gap_1p5().items_center().px_2().py_0p5().rounded_full()
+                .bg(color.opacity(0.10)).border_1().border_color(color.opacity(0.24)).text_xs()
+                .child(div().size(px(7.)).rounded_full().bg(color).flex_shrink_0())
                 .child(div().text_color(muted).child(name.to_string()))
-                .child(div().font_bold().child(value.map(|v| format!("{v:.1}%")).unwrap_or_else(|| "-".into())))
+                .child(div().font_bold().text_color(color).child(value.map(|v| format!("{v:.1}%")).unwrap_or_else(|| "-".into())))
         };
         let note = if range == Range::Live { t.summary_history_note } else { t.summary_archive_note };
-        let mut card = v_flex().gap_2().p_3().rounded(radius).border_1().border_color(border)
-            .child(
-                h_flex().gap_3().items_center().justify_between().flex_wrap()
-                    .child(v_flex()
-                        .child(div().text_sm().font_bold().child(t.summary_history_heading))
-                        .child(div().text_xs().text_color(muted).child(note)))
-                    .child(h_flex().gap_3().items_center().flex_wrap()
-                        .child(legend(cpu_color, t.summary_cpu_series, latest.map(|p| p.1)))
-                        .child(legend(memory_color, t.summary_memory_series, latest.map(|p| p.2)))
-                        .child(range_row)),
-            );
+        let chart_h = if layout.content_w < 500.0 { px(140.) } else { px(172.) };
 
-        let placeholder = |content: AnyElement| div().h(px(160.)).flex().items_center().justify_center().px_4().text_xs().text_color(muted).child(content);
+        let history_title = h_flex().gap_2p5().items_center().min_w_0()
+            .child(icon_tile(Lucide::Activity, cx.theme().blue, 28.))
+            .child(v_flex().flex_1().min_w_0()
+                .child(div().text_sm().font_bold().truncate().child(t.summary_history_heading))
+                .child(div().text_xs().text_color(muted).truncate().child(note)));
+        let history_controls = h_flex().gap_2().items_center().flex_wrap()
+            .child(legend(cpu_color, t.summary_cpu_series, latest.map(|p| p.1)))
+            .child(legend(memory_color, t.summary_memory_series, latest.map(|p| p.2)))
+            .child(range_row);
+        let history_header: AnyElement = if layout.content_w < 540.0 {
+            v_flex().w_full().min_w_0().gap_2()
+                .child(history_title)
+                .child(history_controls)
+                .into_any_element()
+        } else {
+            h_flex().w_full().min_w_0().gap_2p5().items_center().justify_between().flex_wrap()
+                .child(history_title)
+                .child(history_controls)
+                .into_any_element()
+        };
+        let mut card = surface_card(cx).gap_3().p_3p5()
+            .child(history_header);
+
+        let placeholder = |content: AnyElement| div().h(chart_h).w_full().flex().items_center().justify_center().px_4().text_xs().text_color(muted).child(content);
         let chart = |points: Vec<(u64, f64, f64)>| {
-            let area = |color: Hsla| linear_gradient(180., linear_color_stop(color.opacity(0.35), 0.), linear_color_stop(color.opacity(0.02), 1.));
+            let area = |color: Hsla| linear_gradient(180., linear_color_stop(color.opacity(0.32), 0.), linear_color_stop(color.opacity(0.02), 1.));
             let mut chart = AreaChart::new(points.into_iter().enumerate())
                 .appear_key(range.seconds())
                 .x(|(i, _)| i.to_string())
@@ -1620,7 +1987,7 @@ impl AwanApp {
                 .tooltip_title(move |(_, p)| i18n::time_ago(lang, p.0, utc_offset).into())
                 .tooltip_value(|_, _, v| format!("{v:.1}%").into());
             if range == Range::Live { chart = chart.point_count(crate::live::HISTORY_LEN); }
-            div().h(px(160.)).w_full().child(chart)
+            div().h(chart_h).w_full().min_w_0().overflow_hidden().child(chart)
         };
 
         if range == Range::Live {
@@ -1654,7 +2021,6 @@ impl AwanApp {
             if setup_running {
                 setup = setup.child(i18n::maintenance_running(lang, &self.terminal().task_title));
             }
-            // An inactive install may still hold older samples worth showing.
             if install || points.len() < 2 {
                 return card.child(placeholder(setup.into_any_element())).into_any_element();
             }
@@ -1679,8 +2045,6 @@ impl AwanApp {
                 .child(h_flex().gap_4().flex_wrap().text_xs().text_color(muted)
                     .child(format!("{} · {cpu_stats}", t.summary_cpu_series))
                     .child(format!("{} · {memory_stats}", t.summary_memory_series)));
-            // Say so when the data covers noticeably less than the range
-            // (sysstat installed recently, or the server was off).
             if (oldest as f64) < range.seconds() as f64 * 0.9 {
                 card = card.child(div().text_xs().text_color(muted).child(i18n::archive_since(lang, &i18n::time_ago(lang, oldest, utc_offset))));
             }
@@ -1719,9 +2083,23 @@ impl AwanApp {
         }
         let t = self.t();
         let lang = self.lang;
+        let layout = self.layout();
+        let pad = layout.page_pad();
         let status = self.live_status_row(crate::live::Kind::Summary, cx);
         let Some(report) = self.terminal().live.data[crate::live::Kind::Summary.index()].as_ref() else {
-            return v_flex().p_4().gap_3().child(status).into_any_element();
+            let muted = cx.theme().muted_foreground;
+            let connected = self.terminal().connected;
+            return v_flex().w_full().min_w_0().p(pad).gap_4()
+                .child(status)
+                .child(
+                    surface_card(cx).p_8().gap_3().items_center().justify_center()
+                        .when(connected, |el| el.child(Spinner::new().color(cx.theme().blue)))
+                        .when(!connected, |el| el.child(icon_tile(Lucide::Server, muted, 42.)))
+                        .child(div().text_sm().font_semibold().text_center().child(
+                            if connected { t.live_reading } else { t.live_offline_hint }
+                        )),
+                )
+                .into_any_element();
         };
         let muted = cx.theme().muted_foreground;
         let can_manage = self.terminal().can_maintain();
@@ -1736,34 +2114,61 @@ impl AwanApp {
         let memory_percent = crate::live::percent(report.value("memory_used"), report.value("memory_total"));
         let disk_percent = crate::live::percent(report.value("disk_used"), report.value("disk_total"));
         let (radius, border) = (cx.theme().radius, cx.theme().border);
-        let (green, yellow, red) = (cx.theme().green, cx.theme().yellow, cx.theme().red);
+        let (green, yellow, red, blue, cyan) = (cx.theme().green, cx.theme().yellow, cx.theme().red, cx.theme().blue, cx.theme().cyan);
         let load_color = move |percent: f64| if percent >= 85.0 { red } else if percent >= 60.0 { yellow } else { green };
+        let ring_size = if layout.is_ultra_narrow() { px(48.) } else if layout.summary_metric_cols() == 1 { px(56.) } else { px(64.) };
 
-        // The ring eases to each new reading (ProgressCircle's own value
-        // transition), so it only animates when a poll changes the value.
-        let metric = |id: &'static str, label: &str, percent: Option<f64>, value: String, note: String| -> AnyElement {
-            let color = percent.map(load_color).unwrap_or(muted);
-            h_flex().flex_1().min_w_0().gap_3().items_center().p_3().rounded(radius).border_1().border_color(border)
-                .bg(linear_gradient(135., linear_color_stop(color.opacity(0.10), 0.), linear_color_stop(color.opacity(0.0), 0.7)))
+        let metric = |id: &'static str, icon: Lucide, accent: Hsla, label: &str, percent: Option<f64>, value: String, note: String| -> AnyElement {
+            let color = percent.map(load_color).unwrap_or(accent);
+            let ring = ProgressCircle::new(id).value(percent.unwrap_or(0.0) as f32).color(color).size(ring_size).flex_shrink_0()
+                .child(div().text_xs().font_bold().text_color(color).child(percent.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "-".into())));
+            let info = v_flex().flex_1().min_w_0().gap_1()
                 .child(
-                    ProgressCircle::new(id).value(percent.unwrap_or(0.0) as f32).color(color).size(px(64.)).flex_shrink_0()
-                        .child(div().text_xs().font_bold().text_color(color).child(percent.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "-".into()))),
+                    h_flex().gap_1p5().items_center().min_w_0()
+                        .child(icon_tile(icon, accent, 22.))
+                        .child(div().text_xs().font_semibold().text_color(muted).truncate().child(label.to_string())),
                 )
+                .child(div().text_base().font_bold().truncate().child(value))
+                .child(div().text_xs().text_color(muted).truncate().child(note));
+            surface_card(cx)
+                .flex_1()
+                .min_w_0()
+                .border_color(color.opacity(0.28))
+                .child(div().w_full().h(px(3.)).bg(linear_gradient(90., linear_color_stop(color, 0.), linear_color_stop(accent.opacity(0.55), 1.))))
                 .child(
-                    v_flex().min_w_0().gap_1()
-                        .child(div().text_xs().text_color(muted).child(label.to_string()))
-                        .child(div().text_lg().font_bold().truncate().child(value))
-                        .child(div().text_xs().text_color(muted).truncate().child(note)),
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_2p5()
+                        .items_center()
+                        .p_3()
+                        .bg(linear_gradient(
+                            135.,
+                            linear_color_stop(color.opacity(0.11), 0.),
+                            linear_color_stop(cx.theme().background.opacity(0.0), 0.7),
+                        ))
+                        .child(ring)
+                        .child(info),
                 )
                 .into_any_element()
         };
 
-        let history_card = self.render_history_card(muted, radius, border, green, can_manage, cx);
+        let cpu_card = metric("summary-cpu", Lucide::Cpu, blue, t.summary_cpu_usage, cpu_percent, cpu, i18n::logical_cpus(lang, report.value("cores")));
+        let mem_card = metric("summary-memory", Lucide::Server, cyan, t.summary_memory, memory_percent, memory, t.summary_memory_note.into());
+        let disk_card = metric("summary-disk", Lucide::HardDrive, green, t.summary_storage, disk_percent, disk, t.summary_storage_note.into());
+
+        let metrics_grid: AnyElement = match layout.summary_metric_cols() {
+            3 => h_flex().w_full().min_w_0().gap_3().child(cpu_card).child(mem_card).child(disk_card).into_any_element(),
+            2 => v_flex().w_full().min_w_0().gap_3()
+                .child(h_flex().w_full().min_w_0().gap_3().child(cpu_card).child(mem_card))
+                .child(disk_card)
+                .into_any_element(),
+            _ => v_flex().w_full().min_w_0().gap_2p5().child(cpu_card).child(mem_card).child(disk_card).into_any_element(),
+        };
+
+        let history_card = self.render_history_card(muted, green, can_manage, layout, cx);
 
         let swap = capacity(report.value("swap_used"), report.value("swap_total"), t);
-        // The address SSH connected to is what reaches the server (a cloud
-        // VM's public IP is usually NAT'ed and missing from its interfaces);
-        // the interface IPs are listed next to it, without repeating it.
         let connected_ip = self.active_host().map(|host| host.address.clone());
         let network_ips: Vec<String> = report.rows.iter()
             .find(|row| row.first().map(String::as_str) == Some("addresses"))
@@ -1771,96 +2176,182 @@ impl AwanApp {
             .map(|value| value.split_whitespace().filter(|ip| Some(*ip) != connected_ip.as_deref()).map(str::to_owned).collect())
             .unwrap_or_default();
 
-        let mut errors = v_flex().gap_1();
+        let mut errors = v_flex().w_full().min_w_0().gap_1p5();
         for row in &report.rows {
             if row.first().is_some_and(|key| key.ends_with("_error")) {
-                errors = errors.child(div().text_xs().text_color(cx.theme().yellow).child(row.join(": ")));
+                errors = errors.child(notice_row(Lucide::TriangleAlert, yellow, radius, row.join(": ")));
             }
         }
 
         let disk_rows: Vec<&Vec<String>> = report.rows.iter().filter(|row| row.first().map(String::as_str) == Some("disk")).collect();
-        let mut disks = v_flex().gap_2().p_3().rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
-            .child(div().text_sm().font_bold().child(t.summary_disks_heading))
-            .child(
-                h_flex().gap_3().text_xs().font_bold().text_color(muted)
-                    .child(div().flex_1().min_w_0().child(t.summary_disk_mount))
-                    .child(div().w(px(140.)).child(t.summary_disk_device))
-                    .child(div().w(px(90.)).child(t.summary_disk_fstype))
-                    .child(div().w(px(140.)).child(t.summary_disk_usage)),
-            );
-        for (index, row) in disk_rows.iter().enumerate() {
-            if row.len() != 6 { continue; }
-            let percent = crate::live::percent(&row[4], &row[5]);
+        let mut disks = surface_card(cx).gap_2p5().p_3p5()
+            .child(card_section_header(Lucide::HardDrive, cyan, t.summary_disks_heading, cx));
+
+        if layout.disk_card_mode() {
+            for (index, row) in disk_rows.iter().enumerate() {
+                if row.len() != 6 { continue; }
+                let percent = crate::live::percent(&row[4], &row[5]);
+                let p_color = percent.map(load_color).unwrap_or(muted);
+                disks = disks.child(
+                    v_flex().w_full().min_w_0().gap_1p5().p_2p5().rounded(px(8.))
+                        .bg(cx.theme().muted.opacity(0.32)).border_1().border_color(border.opacity(0.6))
+                        .child(
+                            h_flex().w_full().min_w_0().gap_2().items_center().justify_between()
+                                .child(div().flex_1().min_w_0().text_xs().font_bold().truncate().child(row[1].clone()))
+                                .child(Tag::secondary().small().child(row[3].clone())),
+                        )
+                        .child(
+                            h_flex().w_full().min_w_0().gap_2().items_center().justify_between()
+                                .child(div().flex_1().min_w_0().text_xs().font_family("monospace").text_color(muted).truncate().child(row[2].clone()))
+                                .child(div().text_xs().font_semibold().flex_shrink_0().child(capacity(&row[4], &row[5], t))),
+                        )
+                        .children(percent.map(|p| Progress::new(("disk-usage", index)).value(p as f32).color(p_color).h(px(5.)))),
+                );
+            }
+        } else {
             disks = disks.child(
-                h_flex().gap_3().text_xs().items_center()
-                    .child(div().flex_1().min_w_0().truncate().child(row[1].clone()))
-                    .child(div().w(px(140.)).text_color(muted).truncate().child(row[2].clone()))
-                    .child(div().w(px(90.)).text_color(muted).child(row[3].clone()))
-                    .child(v_flex().w(px(140.)).gap_1()
-                        .child(capacity(&row[4], &row[5], t))
-                        .children(percent.map(|p| Progress::new(("disk-usage", index)).value(p as f32).color(load_color(p)).h(px(4.))))),
+                h_flex().w_full().min_w_0().gap_3().px_2().py_1p5().rounded(px(6.))
+                    .bg(cx.theme().muted.opacity(0.45)).text_xs().font_bold().text_color(muted)
+                    .child(div().flex_1().min_w_0().truncate().child(t.summary_disk_mount))
+                    .child(div().w(px(120.)).flex_shrink_0().truncate().child(t.summary_disk_device))
+                    .child(div().w(px(68.)).flex_shrink_0().truncate().child(t.summary_disk_fstype))
+                    .child(div().w(px(136.)).flex_shrink_0().truncate().child(t.summary_disk_usage)),
             );
+            for (index, row) in disk_rows.iter().enumerate() {
+                if row.len() != 6 { continue; }
+                let percent = crate::live::percent(&row[4], &row[5]);
+                disks = disks.child(
+                    h_flex().w_full().min_w_0().gap_3().px_2().py_1p5().text_xs().items_center()
+                        .border_b_1().border_color(border.opacity(0.4))
+                        .child(div().flex_1().min_w_0().font_medium().truncate().child(row[1].clone()))
+                        .child(div().w(px(120.)).flex_shrink_0().font_family("monospace").text_color(muted).truncate().child(row[2].clone()))
+                        .child(div().w(px(68.)).flex_shrink_0().child(Tag::secondary().small().child(row[3].clone())))
+                        .child(v_flex().w(px(136.)).flex_shrink_0().gap_1()
+                            .child(div().font_medium().truncate().child(capacity(&row[4], &row[5], t)))
+                            .children(percent.map(|p| Progress::new(("disk-usage", index)).value(p as f32).color(load_color(p)).h(px(5.))))),
+                );
+            }
         }
 
-        let mut content = v_flex().w_full().p_4().gap_3()
-            .child(status)
-            .child(h_flex().gap_3()
-                .child(metric("summary-cpu", t.summary_cpu_usage, cpu_percent, cpu, i18n::logical_cpus(lang, report.value("cores"))))
-                .child(metric("summary-memory", t.summary_memory, memory_percent, memory, t.summary_memory_note.into()))
-                .child(metric("summary-disk", t.summary_storage, disk_percent, disk, t.summary_storage_note.into())))
-            .child(history_card)
-            .child(
-                v_flex().gap_2().p_3().rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
-                    .child(labeled_row(t.summary_hostname, report.value("hostname"), muted))
-                    .children(connected_ip.map(|ip| copy_values_row(t.summary_ip, vec![ip], t, muted)))
-                    .when(!network_ips.is_empty(), |card| card.child(copy_values_row(t.summary_network_ips, network_ips, t, muted)))
-                    .child(labeled_row(t.summary_os, report.value("os"), muted))
-                    .child(labeled_row(t.summary_kernel, report.value("kernel"), muted))
-                    .child(labeled_row(t.summary_cpu_model, report.value("cpu_model"), muted))
-                    .child(labeled_row(t.summary_swap, &swap, muted))
-                    .child(labeled_row(t.summary_uptime, &uptime, muted))
-                    .child(labeled_row(t.summary_ssh, t.summary_ssh_connected, muted)),
-            );
-        if !disk_rows.is_empty() { content = content.child(disks); }
+        let stacked_kv = layout.stacked_kv();
+        let sys_info_card = surface_card(cx).gap_1().p_3p5()
+            .child(card_section_header(Lucide::Server, blue, "System Information", cx))
+            .child(v_flex().w_full().min_w_0().pt_1()
+                .child(labeled_row(t.summary_hostname, report.value("hostname"), muted, stacked_kv, border))
+                .children(connected_ip.map(|ip| copy_values_row(t.summary_ip, vec![ip], t, muted, stacked_kv, border)))
+                .when(!network_ips.is_empty(), |card| card.child(copy_values_row(t.summary_network_ips, network_ips, t, muted, stacked_kv, border)))
+                .child(labeled_row(t.summary_os, report.value("os"), muted, stacked_kv, border))
+                .child(labeled_row(t.summary_kernel, report.value("kernel"), muted, stacked_kv, border))
+                .child(labeled_row(t.summary_cpu_model, report.value("cpu_model"), muted, stacked_kv, border))
+                .child(labeled_row(t.summary_swap, &swap, muted, stacked_kv, border))
+                .child(labeled_row(t.summary_uptime, &uptime, muted, stacked_kv, border))
+                .child(labeled_row(t.summary_ssh, t.summary_ssh_connected, muted, stacked_kv, border)));
+
+        let mut left_col = v_flex().flex_1().min_w_0().w_full().gap_3().child(sys_info_card);
+        if !disk_rows.is_empty() { left_col = left_col.child(disks); }
+
+        let mut right_col = v_flex().flex_1().min_w_0().w_full().gap_3();
 
         if let Some(count) = report.value("updates_available").parse::<u32>().ok() {
-            let mut updates = v_flex().gap_2().p_3().rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
-                .child(div().text_sm().font_bold().child(t.summary_updates_heading));
+            let status_accent = if count == 0 { green } else { yellow };
+            let mut updates = surface_card(cx).gap_3().p_3p5()
+                .child(card_section_header(Lucide::RefreshCw, status_accent, t.summary_updates_heading, cx));
             updates = if count == 0 {
-                updates.child(div().text_xs().text_color(cx.theme().green).child(t.summary_updates_none))
+                updates.child(notice_row(Lucide::CircleCheck, green, px(8.), t.summary_updates_none))
             } else {
-                updates
-                    .child(div().text_xs().text_color(cx.theme().yellow).child(i18n::updates_available(lang, count)))
-                    .child(Button::new("summary-update-system").small().primary().label(t.control_update_system).disabled(!can_manage)
-                        .on_click(cx.listener(|this, _, window, cx| { this.confirm_system_update(window, cx); })))
+                updates.child(notice_row(Lucide::CircleAlert, yellow, px(8.), i18n::updates_available(lang, count)))
             };
-            // Visible here too (not just on Server Control) so clicking
-            // Update System from Summary still shows whether it's running
-            // or finished, instead of looking like nothing happened.
+            let mut update_actions = h_flex().w_full().gap_2().items_center().flex_wrap()
+                .child(Button::new("summary-update-system").small().primary().icon(Lucide::RefreshCw).label(t.control_update_system).disabled(!can_manage)
+                    .on_click(cx.listener(|this, _, window, cx| { this.confirm_system_update(window, cx); })));
+            if let Some(release) = report.rows.iter()
+                .find(|row| row.first().map(String::as_str) == Some("os_upgrade"))
+                .and_then(|row| row.get(1))
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let release_owned = release.to_owned();
+                updates = updates.child(notice_row(
+                    Lucide::TriangleAlert,
+                    yellow,
+                    px(8.),
+                    format!("{}: {release}", i18n::tr_lang(lang, "OS release upgrade available", "Pembaruan rilis OS tersedia")),
+                ));
+                update_actions = update_actions.child(
+                    solid_danger(Button::new("summary-upgrade-os").small()).label("Upgrade OS").disabled(!can_manage)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.confirm_os_upgrade(release_owned.clone(), window, cx);
+                        })),
+                );
+            }
+            updates = updates.child(update_actions);
             if self.terminal().update_running {
-                updates = updates.child(div().text_xs().text_color(muted).child(i18n::maintenance_running(lang, &self.terminal().task_title)));
+                let (pct, stage) = self.terminal().update_progress.clone().unwrap_or((5, String::new()));
+                let status_line = if stage.is_empty() {
+                    format!("{} ({pct}%)", i18n::maintenance_running(lang, &self.terminal().task_title))
+                } else {
+                    format!("{} · {pct}% · {stage}", self.terminal().task_title)
+                };
+                updates = updates.child(
+                    v_flex().gap_1().w_full().min_w_0()
+                        .child(
+                            h_flex().gap_2().items_center().min_w_0()
+                                .child(Spinner::new().small().color(muted))
+                                .child(div().flex_1().min_w_0().text_xs().text_color(muted).truncate().child(status_line)),
+                        )
+                        .child(Progress::new("summary-update-progress").value(pct as f32).color(green).h(px(6.))),
+                );
             } else if let Some(result) = &self.terminal().update_result {
-                updates = updates.child(div().text_xs().text_color(muted).child(result.clone()));
+                if self.terminal().update_ok {
+                    updates = updates.child(notice_row(Lucide::Check, green, px(8.), result.clone()));
+                } else {
+                    updates = updates
+                        .child(notice_row(Lucide::TriangleAlert, red, px(8.), result.clone()))
+                        .child(
+                            h_flex().gap_2().items_center().flex_wrap().child(
+                                Button::new("summary-fix-packages").small().outline().icon(Lucide::RefreshCw)
+                                    .label(i18n::tr_lang(lang, "Fix Packages (dpkg & apt -f)", "Perbaiki Paket (dpkg & apt -f)"))
+                                    .disabled(!can_manage)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_fix_packages(window, cx);
+                                    })),
+                            ),
+                        );
+                }
             }
             if report.value("reboot_required") == "1" {
-                updates = updates.child(div().text_xs().text_color(cx.theme().red).child(t.summary_reboot_required));
+                updates = updates.child(notice_row(Lucide::TriangleAlert, red, px(8.), t.summary_reboot_required));
             }
-            content = content.child(updates);
+            right_col = right_col.child(updates);
         }
 
-        content = content.child(
-            v_flex().gap_2().p_3().rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
-                .child(div().text_sm().font_bold().child(t.summary_power_heading))
+        right_col = right_col.child(
+            surface_card(cx)
+                .border_color(red.opacity(0.28))
+                .gap_3()
+                .p_3p5()
+                .child(card_section_header(Lucide::Power, red, t.summary_power_heading, cx))
                 .child(
-                    h_flex().gap_2()
-                        .child(solid_danger(Button::new("summary-reboot").small()).label(t.control_reboot).disabled(!can_manage)
+                    h_flex().w_full().gap_2().flex_wrap()
+                        .child(solid_danger(Button::new("summary-reboot").small()).icon(Lucide::RotateCw).label(t.control_reboot).disabled(!can_manage)
                             .on_click(cx.listener(|this, _, window, cx| { this.confirm_power_action(true, window, cx); })))
-                        .child(solid_danger(Button::new("summary-shutdown").small()).label(t.control_shutdown).disabled(!can_manage)
+                        .child(solid_danger(Button::new("summary-shutdown").small()).icon(Lucide::Power).label(t.control_shutdown).disabled(!can_manage)
                             .on_click(cx.listener(|this, _, window, cx| { this.confirm_power_action(false, window, cx); }))),
                 ),
         );
 
-        content.child(errors)
+        let columns: AnyElement = if layout.summary_two_col() {
+            h_flex().w_full().min_w_0().gap_3().items_start().child(left_col).child(right_col).into_any_element()
+        } else {
+            v_flex().w_full().min_w_0().gap_3().child(left_col).child(right_col).into_any_element()
+        };
+
+        v_flex().w_full().min_w_0().p(pad).gap_3p5()
+            .child(status)
+            .child(metrics_grid)
+            .child(history_card)
+            .child(columns)
+            .child(errors)
             .child(div().text_xs().text_color(muted).child(t.summary_refresh_note))
             .into_any_element()
     }
@@ -1875,51 +2366,43 @@ impl AwanApp {
         }
         let t = self.t();
         let lang = self.lang;
+        let layout = self.layout();
+        let pad = layout.page_pad();
         let status = self.live_status_row(crate::live::Kind::Ports, cx);
         let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
         let can_manage = self.terminal().can_maintain();
 
-        let mut content = v_flex().w_full().p_4().gap_3().child(status);
+        let mut content = v_flex().w_full().min_w_0().p(pad).gap_3p5().child(status);
 
-        // UFW rejects allow/deny while inactive anyway (see `live.rs`), so
-        // surface an explicit "enable first" step at the very top - before
-        // the raw rule dumps and manage controls - instead of letting the
-        // user scroll past all of that only to hit a disabled button.
         let ufw_inactive = self.firewall_engine == "ufw" && self.terminal().live.data[crate::live::Kind::Ports.index()].as_ref().is_some_and(|report| {
             report.rows.iter().any(|row| row.len() == 3 && row[0] == "firewall" && row[1] == "ufw" && !row[2].trim_start().starts_with("Status: active"))
         });
         if ufw_inactive {
-            // While UFW is inactive, the raw per-engine dumps below are
-            // just noise in front of the one action that matters (enable
-            // it first) - skip straight to that instead of showing them.
-            content = content.child(div().text_xs().text_color(cx.theme().yellow).child(t.firewall_inactive_warning));
             content = content.child(
-                Button::new("fw-enable").label(t.firewall_enable_button).disabled(!can_manage)
-                    .on_click(cx.listener(|this, _, window, cx| this.confirm_firewall_toggle(true, window, cx))),
+                surface_card(cx).p_4().gap_3()
+                    .child(card_section_header(Lucide::Shield, cx.theme().yellow, "UFW", cx))
+                    .child(notice_row(Lucide::TriangleAlert, cx.theme().yellow, px(8.), t.firewall_inactive_warning))
+                    .child(h_flex().child(
+                        Button::new("fw-enable").primary().small().label(t.firewall_enable_button).disabled(!can_manage)
+                            .on_click(cx.listener(|this, _, window, cx| this.confirm_firewall_toggle(true, window, cx))),
+                    )),
             );
             return content.into_any_element();
         }
 
-        content = content.child(div().text_sm().font_bold().child(t.ports_manage_heading));
         let detected = self.terminal().live.data[crate::live::Kind::Ports.index()].as_ref().is_some_and(|report| {
             report.rows.iter().any(|row| row.len() == 3 && row[0] == "firewall" && row[1] == self.firewall_engine)
         });
-        let mut engine_row = h_flex().gap_2().items_center()
+        let mut engine_row = h_flex().w_full().gap_2().items_center().flex_wrap()
             .child(Button::new("fw-ufw").small().selected(self.firewall_engine == "ufw").label("UFW")
                 .on_click(cx.listener(|this, _, _, cx| { this.firewall_engine = "ufw".into(); cx.notify(); })))
             .child(Button::new("fw-firewalld").small().selected(self.firewall_engine == "firewalld").label("firewalld (runtime)")
                 .on_click(cx.listener(|this, _, _, cx| { this.firewall_engine = "firewalld".into(); cx.notify(); })));
         if detected {
-            // Reaching this point means the selected engine is already
-            // running (UFW's inactive case returns earlier above), so
-            // offer the mirror action to the enable button shown there.
-            // Labeled with the engine name so it reads distinctly from the
-            // generic "Reload" button above (that one re-fetches this
-            // page's live data; this one runs `ufw reload`/`firewall-cmd
-            // --reload` on the server).
             let reload_label = SharedString::from(format!("{} {}", if self.firewall_engine == "ufw" { "UFW" } else { "firewalld" }, t.firewall_reload_button));
             engine_row = engine_row.child(
-                Button::new("fw-reload").small().label(reload_label).disabled(!can_manage)
+                Button::new("fw-reload").small().outline().icon(Lucide::RefreshCw).label(reload_label).disabled(!can_manage)
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_firewall_reload(window, cx))),
             );
             engine_row = engine_row.child(
@@ -1927,63 +2410,83 @@ impl AwanApp {
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_firewall_toggle(false, window, cx))),
             );
         }
-        content = content.child(engine_row);
-        content = content.child(
-            h_flex().gap_2().items_center()
-                .child(Input::new(&self.firewall_port).w(px(90.)))
-                .child(Checkbox::new("fw-udp").label(t.ports_udp_checkbox).checked(self.firewall_udp)
-                    .on_change(cx.listener(|this, value, _, cx| { this.firewall_udp = *value; cx.notify(); }))),
-        );
         let port_value = self.firewall_port.read(cx).value().to_string().parse::<u16>().ok().filter(|port| *port != 0);
         let allow_label = t.ports_allow_label;
         let deny_label = if self.firewall_engine == "ufw" { t.ports_deny_label_ufw } else { t.ports_deny_label_other };
-        content = content.child(
-            h_flex().gap_2()
-                .child(Button::new("fw-allow").label(allow_label).disabled(!(detected && port_value.is_some() && can_manage))
-                    .on_click(cx.listener(move |this, _, window, cx| this.confirm_firewall_action(port_value, true, window, cx))))
-                .child(solid_danger(Button::new("fw-deny")).label(deny_label).disabled(!(detected && port_value.is_some() && can_manage))
-                    .on_click(cx.listener(move |this, _, window, cx| this.confirm_firewall_action(port_value, false, window, cx)))),
-        );
-        content = content.child(div().text_xs().text_color(muted).child(t.ports_footnote));
+
+        let manage_card = surface_card(cx).p_3p5().gap_3()
+            .child(card_section_header(Lucide::Shield, cx.theme().red, t.ports_manage_heading, cx))
+            .child(engine_row)
+            .child(
+                h_flex().w_full().gap_2p5().items_center().flex_wrap()
+                    .child(Input::new(&self.firewall_port).w(px(110.)))
+                    .child(Checkbox::new("fw-udp").label(t.ports_udp_checkbox).checked(self.firewall_udp)
+                        .on_change(cx.listener(|this, value, _, cx| { this.firewall_udp = *value; cx.notify(); })))
+                    .child(Button::new("fw-allow").small().primary().label(allow_label).disabled(!(detected && port_value.is_some() && can_manage))
+                        .on_click(cx.listener(move |this, _, window, cx| this.confirm_firewall_action(port_value, true, window, cx))))
+                    .child(solid_danger(Button::new("fw-deny")).small().label(deny_label).disabled(!(detected && port_value.is_some() && can_manage))
+                        .on_click(cx.listener(move |this, _, window, cx| this.confirm_firewall_action(port_value, false, window, cx)))),
+            )
+            .child(div().text_xs().text_color(muted).child(t.ports_footnote));
+        content = content.child(manage_card);
 
         if let Some(report) = self.terminal().live.data[crate::live::Kind::Ports.index()].as_ref() {
             let mut found = false;
             for row in &report.rows {
                 if row.first().is_some_and(|key| key == "firewall_error") {
-                    content = content.child(div().text_xs().text_color(cx.theme().yellow).child(row[1..].join(": ")));
+                    content = content.child(notice_row(Lucide::TriangleAlert, cx.theme().yellow, px(8.), row[1..].join(": ")));
                 } else if row.first().is_some_and(|key| key == "firewall") && row.len() == 3 {
                     found = true;
                     if row[1] == "ufw" {
                         let rules = parse_ufw_rules(&row[2]);
-                        let mut card = v_flex().gap_1().p_2().rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
-                            .child(div().text_sm().font_bold().child(i18n::firewall_rules_heading(lang, &row[1])));
+                        let mut card = surface_card(cx).gap_2().p_3p5()
+                            .child(card_section_header(Lucide::Shield, cx.theme().blue, i18n::firewall_rules_heading(lang, &row[1]), cx));
                         if rules.is_empty() {
                             card = card.child(div().text_xs().text_color(muted).child(t.firewall_no_rules));
                         } else {
                             let green = cx.theme().green;
                             let red = cx.theme().red;
                             let delete_label = t.firewall_delete_rule_button;
+                            let compact_rules = layout.content_w < 540.0;
                             card = card.children(rules.into_iter().map(|(number, to, action, from)| {
                                 let action_color = if action.to_uppercase().starts_with("ALLOW") { green } else { red };
                                 let to_for_click = to.clone();
                                 let action_for_click = action.clone();
-                                h_flex().gap_3().items_center().text_xs().p_1()
-                                    .child(div().w(px(170.)).font_family("monospace").child(to))
-                                    .child(div().w(px(90.)).text_color(action_color).child(action))
-                                    .child(div().flex_1().text_color(muted).child(from))
-                                    .child(solid_danger(Button::new(("fw-rule-delete", number as usize))).small().label(delete_label).disabled(!can_manage)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.confirm_firewall_delete_rule(number, to_for_click.clone(), action_for_click.clone(), window, cx);
-                                        })))
-                                    .into_any_element()
+                                let del_btn = solid_danger(Button::new(("fw-rule-delete", number as usize))).small().label(delete_label).disabled(!can_manage)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.confirm_firewall_delete_rule(number, to_for_click.clone(), action_for_click.clone(), window, cx);
+                                    }));
+                                if compact_rules {
+                                    v_flex().w_full().min_w_0().gap_1p5().p_2p5().rounded(px(8.))
+                                        .bg(cx.theme().muted.opacity(0.3)).border_1().border_color(border.opacity(0.6))
+                                        .child(
+                                            h_flex().w_full().min_w_0().gap_2().items_center().justify_between()
+                                                .child(div().flex_1().min_w_0().text_xs().font_family("monospace").font_bold().truncate().child(to))
+                                                .child(status_pill(action_color, action, false)),
+                                        )
+                                        .child(
+                                            h_flex().w_full().min_w_0().gap_2().items_center().justify_between()
+                                                .child(div().flex_1().min_w_0().text_xs().text_color(muted).truncate().child(from))
+                                                .child(del_btn),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    h_flex().w_full().min_w_0().gap_3().items_center().text_xs().px_2().py_1p5()
+                                        .border_b_1().border_color(border.opacity(0.45))
+                                        .child(div().w(px(160.)).flex_shrink_0().font_family("monospace").font_medium().truncate().child(to))
+                                        .child(div().w(px(100.)).flex_shrink_0().child(status_pill(action_color, action, false)))
+                                        .child(div().flex_1().min_w_0().text_color(muted).truncate().child(from))
+                                        .child(del_btn)
+                                        .into_any_element()
+                                }
                             }));
                         }
                         content = content.child(card);
                     } else {
                         content = content.child(
-                            v_flex().gap_1().p_2().rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
-                                .child(div().text_sm().font_bold().child(i18n::firewall_rules_heading(lang, &row[1])))
-                                .child(div().text_xs().font_family("monospace").child(row[2].clone())),
+                            surface_card(cx).gap_2().p_3p5()
+                                .child(card_section_header(Lucide::Shield, cx.theme().blue, i18n::firewall_rules_heading(lang, &row[1]), cx))
+                                .child(div().w_full().p_2p5().rounded(px(8.)).bg(cx.theme().muted.opacity(0.4)).text_xs().font_family("monospace").child(row[2].clone())),
                         );
                     }
                 }
@@ -1994,6 +2497,576 @@ impl AwanApp {
         }
 
         content.into_any_element()
+    }
+
+    fn handle_caddy_result(&mut self, result: Result<crate::caddy::Reply, String>, window: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            Ok(crate::caddy::Reply::Listed(status)) => {
+                self.terminal_mut().caddy.status = Some(status);
+                self.terminal_mut().caddy.error = None;
+            }
+            Ok(crate::caddy::Reply::Read { filename, text }) => {
+                self.terminal_mut().caddy.selected_file = Some(filename.clone());
+                self.terminal_mut().caddy.error = None;
+                self.terminal_mut().caddy.notice = None;
+                self.caddy_filename.update(cx, |input, cx| input.set_value(&filename, window, cx));
+                self.caddy_raw_text.update(cx, |state, cx| state.set_value(&text, window, cx));
+                self.caddy_original_text = text.clone();
+                if let Some(form) = crate::caddy::parse_caddyfile_to_form(&filename, &text) {
+                    self.caddy_apply_form_to_ui(&form, window, cx);
+                } else {
+                    let lang = self.lang;
+                    self.caddy_raw_mode = true;
+                    self.terminal_mut().caddy.notice = Some(i18n::tr_lang(
+                        lang,
+                        "This configuration uses custom directives; opened in Raw Editor.",
+                        "Konfigurasi ini menggunakan directive custom; dibuka di Raw Editor.",
+                    ).into());
+                    self.terminal_mut().caddy.notice_is_error = false;
+                }
+            }
+            Ok(crate::caddy::Reply::Saved { filename, message }) => {
+                self.terminal_mut().caddy.selected_file = Some(filename.clone());
+                self.terminal_mut().caddy.notice = Some(message);
+                self.terminal_mut().caddy.notice_is_error = false;
+                self.caddy_original_text = self.caddy_raw_text.read(cx).value().to_string();
+                let _ = self.terminal_mut().request_caddy(crate::caddy::Request::List);
+            }
+            Ok(crate::caddy::Reply::Deleted { filename, message }) => {
+                if self.terminal().caddy.selected_file.as_deref() == Some(filename.as_str()) {
+                    self.caddy_new_site(window, cx);
+                }
+                self.terminal_mut().caddy.notice = Some(message);
+                self.terminal_mut().caddy.notice_is_error = false;
+                let _ = self.terminal_mut().request_caddy(crate::caddy::Request::List);
+            }
+            Err(error) => {
+                self.terminal_mut().caddy.notice = Some(error);
+                self.terminal_mut().caddy.notice_is_error = true;
+            }
+        }
+        cx.notify();
+    }
+
+    fn caddy_current_form(&self, cx: &Context<Self>) -> crate::caddy::SiteFormConfig {
+        crate::caddy::SiteFormConfig {
+            filename: self.caddy_filename.read(cx).value().to_string(),
+            domains: self.caddy_domains.read(cx).value().to_string(),
+            mode: self.caddy_site_mode,
+            upstream: self.caddy_upstream.read(cx).value().to_string(),
+            root_path: self.caddy_root_path.read(cx).value().to_string(),
+            spa_fallback: self.caddy_spa_fallback,
+            redirect_target: self.caddy_redirect_target.read(cx).value().to_string(),
+            redirect_permanent: self.caddy_redirect_permanent,
+            enable_encode: self.caddy_encode,
+            tls_mode: self.caddy_tls_mode,
+            tls_email: self.caddy_tls_email.read(cx).value().to_string(),
+        }
+    }
+
+    fn caddy_apply_form_to_ui(&mut self, form: &crate::caddy::SiteFormConfig, window: &mut Window, cx: &mut Context<Self>) {
+        self.caddy_filename.update(cx, |input, cx| input.set_value(&form.filename, window, cx));
+        self.caddy_domains.update(cx, |input, cx| input.set_value(&form.domains, window, cx));
+        self.caddy_site_mode = form.mode;
+        self.caddy_upstream.update(cx, |input, cx| input.set_value(&form.upstream, window, cx));
+        self.caddy_root_path.update(cx, |input, cx| input.set_value(&form.root_path, window, cx));
+        self.caddy_spa_fallback = form.spa_fallback;
+        self.caddy_redirect_target.update(cx, |input, cx| input.set_value(&form.redirect_target, window, cx));
+        self.caddy_redirect_permanent = form.redirect_permanent;
+        self.caddy_encode = form.enable_encode;
+        self.caddy_tls_mode = form.tls_mode;
+        self.caddy_tls_email.update(cx, |input, cx| input.set_value(&form.tls_email, window, cx));
+    }
+
+    fn caddy_new_site(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_mut().caddy.selected_file = None;
+        self.terminal_mut().caddy.notice = None;
+        let def = crate::caddy::SiteFormConfig::default();
+        self.caddy_apply_form_to_ui(&def, window, cx);
+        self.caddy_raw_text.update(cx, |state, cx| state.set_value("", window, cx));
+        self.caddy_original_text.clear();
+        self.caddy_raw_mode = false;
+        self.narrow_pane_open = false;
+        cx.notify();
+    }
+
+    fn caddy_sync_form_to_raw(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<String, String> {
+        let form = self.caddy_current_form(cx);
+        let generated = crate::caddy::generate_caddyfile(&form).map_err(|e| format!("{e:#}"))?;
+        self.caddy_raw_text.update(cx, |state, cx| state.set_value(&generated, window, cx));
+        Ok(generated)
+    }
+
+    fn caddy_save_and_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_filename = self.caddy_filename.read(cx).value().to_string();
+        let filename = match crate::caddy::normalize_site_filename(&raw_filename) {
+            Ok(name) => name,
+            Err(err) => {
+                self.terminal_mut().caddy.notice = Some(format!("{err:#}"));
+                self.terminal_mut().caddy.notice_is_error = true;
+                cx.notify();
+                return;
+            }
+        };
+        self.caddy_filename.update(cx, |input, cx| input.set_value(&filename, window, cx));
+
+        let text = if self.caddy_raw_mode {
+            self.caddy_raw_text.read(cx).value().to_string()
+        } else {
+            match self.caddy_sync_form_to_raw(window, cx) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.terminal_mut().caddy.notice = Some(err);
+                    self.terminal_mut().caddy.notice_is_error = true;
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        self.terminal_mut().caddy.notice = None;
+        if let Err(err) = self.terminal_mut().request_caddy(crate::caddy::Request::Save { filename, text }) {
+            self.terminal_mut().caddy.notice = Some(err);
+            self.terminal_mut().caddy.notice_is_error = true;
+        }
+        cx.notify();
+    }
+
+    fn confirm_caddy_delete(&mut self, filename: String, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity();
+        let display_name = filename.clone();
+        let lang = self.lang;
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let filename_confirm = filename.clone();
+            let app_confirm = app.clone();
+            alert
+                .title(format!("{} {display_name}?", i18n::tr_lang(lang, "Delete site", "Hapus site")))
+                .description(match lang {
+                    Language::English => format!(
+                        "File /etc/caddy/sites/{display_name} will be deleted, then caddy validate and systemctl reload caddy will run (with auto-rollback on failure)."
+                    ),
+                    Language::Indonesian => format!(
+                        "File /etc/caddy/sites/{display_name} akan dihapus, lalu caddy validate dan systemctl reload caddy akan dijalankan (auto-rollback jika gagal)."
+                    ),
+                })
+                .confirm()
+                .ok_text(i18n::tr_lang(lang, "Delete", "Hapus"))
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    app_confirm.update(cx, |this, cx| {
+                        let _ = this.terminal_mut().request_caddy(crate::caddy::Request::Delete {
+                            filename: filename_confirm.clone(),
+                        });
+                        cx.notify();
+                    });
+                    true
+                })
+        });
+    }
+
+    fn render_caddy(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let lang = self.lang;
+        let connected = self.terminal().connected;
+        if connected && self.terminal().caddy.status.is_none() && !self.terminal().caddy.busy && self.terminal().caddy.error.is_none() {
+            let _ = self.terminal_mut().request_caddy(crate::caddy::Request::List);
+        }
+
+        if !self.terminal().is_caddy_installed() {
+            let muted = cx.theme().muted_foreground;
+            let border = cx.theme().border;
+            let radius = cx.theme().radius;
+            let busy = self.terminal().caddy.busy;
+            return v_flex().flex_1().min_h_0().size_full().p_6().items_center().justify_center()
+                .child(
+                    v_flex().max_w(px(460.)).p_5().gap_3().rounded(radius).border_1().border_color(border)
+                        .child(div().text_sm().font_bold().child(i18n::tr_lang(lang, "Caddy is not installed", "Caddy belum terpasang")))
+                        .child(div().text_xs().text_color(muted).child(
+                            if busy {
+                                i18n::tr_lang(lang, "Checking Caddy availability on the server...", "Sedang memeriksa ketersediaan Caddy di server...")
+                            } else {
+                                i18n::tr_lang(lang, "Caddy was not detected on this server. Please install Caddy from the Applications page first.", "Caddy belum terdeteksi di server ini. Silakan install Caddy terlebih dahulu melalui halaman Applications.")
+                            }
+                        ))
+                        .child(
+                            h_flex().gap_2()
+                                .child(
+                                    Button::new("caddy-goto-apps").primary().small().icon(Lucide::Package)
+                                        .label(i18n::tr_lang(lang, "Open Applications", "Buka Applications"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.page = Page::Tools;
+                                            this.package_tab = 0;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("caddy-recheck").small().icon(Lucide::RefreshCw)
+                                        .label(i18n::tr_lang(lang, "Check Again", "Periksa Ulang"))
+                                        .disabled(!(connected && !busy))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let _ = this.terminal_mut().request_caddy(crate::caddy::Request::List);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let radius = cx.theme().radius;
+        let busy = self.terminal().caddy.busy;
+        let can_manage = self.terminal().can_maintain() && !busy;
+
+        let layout = self.layout();
+        let stacked = layout.split_stacked();
+
+        // Header status bar
+        let mut header = h_flex().w_full().min_w_0().items_center().justify_between().gap_2p5().px(layout.page_pad()).py_2p5()
+            .border_b_1().border_color(border).flex_wrap();
+
+        let mut status_badges = h_flex().gap_2().items_center().flex_wrap();
+        if let Some(status) = &self.terminal().caddy.status {
+            if status.installed {
+                status_badges = status_badges.child(Tag::success().small().child(format!("Caddy {}", if status.version.is_empty() { "installed" } else { &status.version })));
+            } else {
+                status_badges = status_badges.child(Tag::danger().small().child(i18n::tr_lang(lang, "Caddy not installed", "Caddy belum terpasang")));
+            }
+            if status.service_active == "active" {
+                status_badges = status_badges.child(Tag::success().small().child("service: active"));
+            } else {
+                status_badges = status_badges.child(Tag::warning().small().child(format!("service: {}", status.service_active)));
+            }
+            if status.caddyfile_exists && !status.imports_sites {
+                status_badges = status_badges.child(Tag::warning().small().child(i18n::tr_lang(
+                    lang,
+                    "/etc/caddy/Caddyfile does not import /etc/caddy/sites/*.caddy yet",
+                    "/etc/caddy/Caddyfile belum import /etc/caddy/sites/*.caddy",
+                )));
+            }
+        } else if !connected {
+            status_badges = status_badges.child(Tag::secondary().small().child("Offline"));
+        }
+
+        let mut right_actions = h_flex().gap_2().items_center();
+        if busy {
+            right_actions = right_actions.child(Spinner::new().small().color(muted));
+        }
+        right_actions = right_actions.child(
+            Button::new("caddy-refresh").small().icon(Lucide::RefreshCw)
+                .label(i18n::tr_lang(lang, "Reload", "Muat Ulang"))
+                .disabled(!(connected && !busy))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let _ = this.terminal_mut().request_caddy(crate::caddy::Request::List);
+                    cx.notify();
+                })),
+        );
+        header = header.child(status_badges).child(right_actions);
+
+        // Left panel: /etc/caddy/sites/*.caddy list
+        let selected_file = self.terminal().caddy.selected_file.clone();
+        let sites = self.terminal().caddy.status.as_ref().map(|s| s.sites.clone()).unwrap_or_default();
+
+        let sites_count = sites.len();
+        let mut site_list = if stacked {
+            v_flex().flex_1().min_h_0().w_full().p_3().gap_2().bg(cx.theme().background)
+        } else {
+            v_flex().w(px(248.)).h_full().min_h_0().border_r_1().border_color(border).p_3().gap_2().bg(cx.theme().background)
+        }
+            .child(
+                h_flex().w_full().items_center().justify_between().gap_2()
+                    .child(div().text_xs().font_bold().text_color(muted).truncate().child("/etc/caddy/sites/"))
+                    .child(
+                        Button::new("caddy-new").xsmall().primary().icon(Lucide::Plus)
+                            .label(i18n::tr_lang(lang, "New Site", "Site Baru"))
+                            .disabled(!connected)
+                            .on_click(cx.listener(|this, _, window, cx| this.caddy_new_site(window, cx))),
+                    ),
+            );
+
+        let mut list_scroll = v_flex().flex_1().min_h_0().gap_1().overflow_y_scrollbar();
+        if sites.is_empty() {
+            list_scroll = list_scroll.child(
+                div().p_2().text_xs().text_color(muted).child(
+                    if connected {
+                        i18n::tr_lang(lang, "No *.caddy files in /etc/caddy/sites/ yet.", "Belum ada file *.caddy di /etc/caddy/sites/.")
+                    } else {
+                        i18n::tr_lang(lang, "Connect SSH to view the sites list.", "Hubungkan SSH untuk melihat daftar site.")
+                    }
+                ),
+            );
+        } else {
+            for (idx, site) in sites.into_iter().enumerate() {
+                let is_selected = selected_file.as_deref() == Some(site.filename.as_str());
+                let fname = site.filename.clone();
+                let mut row = Button::new(("caddy-site", idx)).small().w_full().justify_start()
+                    .label(format!("{} ({})", site.filename, format_bytes(site.bytes)))
+                    .disabled(busy);
+                if is_selected {
+                    row = row.primary();
+                } else {
+                    row = row.ghost();
+                }
+                list_scroll = list_scroll.child(row.on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.terminal_mut().request_caddy(crate::caddy::Request::Read { filename: fname.clone() });
+                    this.narrow_pane_open = false;
+                    cx.notify();
+                })));
+            }
+        }
+        site_list = site_list.child(list_scroll);
+
+        // Right panel: Toolbar + Notice + Form / Raw Editor
+        let mut editor_panel = v_flex().flex_1().min_w_0().h_full().min_h_0().p_4().gap_3();
+
+        let delete_target = selected_file.clone();
+        let mode_switch = h_flex().gap_1()
+            .child(
+                Button::new("caddy-mode-form").small().label("Form")
+                    .selected(!self.caddy_raw_mode)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.caddy_raw_mode {
+                            let fname = this.caddy_filename.read(cx).value().to_string();
+                            let raw = this.caddy_raw_text.read(cx).value().to_string();
+                            if !raw.trim().is_empty() {
+                                if let Some(form) = crate::caddy::parse_caddyfile_to_form(&fname, &raw) {
+                                    this.caddy_apply_form_to_ui(&form, window, cx);
+                                } else {
+                                    let lang = this.lang;
+                                    this.terminal_mut().caddy.notice = Some(i18n::tr_lang(
+                                        lang,
+                                        "Raw Caddyfile contains custom directives not represented in the Form; saving from Form will overwrite the block.",
+                                        "Raw Caddyfile memiliki directive custom yang tidak terwakili Form; perubahan di Form akan menimpa blok saat disimpan.",
+                                    ).into());
+                                    this.terminal_mut().caddy.notice_is_error = false;
+                                }
+                            }
+                            this.caddy_raw_mode = false;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                Button::new("caddy-mode-raw").small().label("Raw Editor")
+                    .selected(self.caddy_raw_mode)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.caddy_raw_mode {
+                            let _ = this.caddy_sync_form_to_raw(window, cx);
+                            this.caddy_raw_mode = true;
+                            cx.notify();
+                        }
+                    })),
+            );
+
+        let file_and_mode = if layout.is_narrow_stack() {
+            v_flex().w_full().min_w_0().gap_2()
+                .child(h_flex().w_full().min_w_0().items_center().gap_2()
+                    .child(div().text_xs().text_color(muted).flex_shrink_0().child("File:"))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.caddy_filename))))
+                .child(mode_switch)
+                .into_any_element()
+        } else {
+            h_flex().items_center().gap_2().flex_1().min_w_0().flex_wrap()
+                .child(div().text_xs().text_color(muted).child("File:"))
+                .child(div().flex_1().min_w(px(140.)).max_w(px(280.)).child(Input::new(&self.caddy_filename)))
+                .child(mode_switch)
+                .into_any_element()
+        };
+
+        let mut action_btns = h_flex().gap_2().items_center().flex_wrap();
+        if let Some(fname) = delete_target {
+            action_btns = action_btns.child(
+                solid_danger(Button::new("caddy-delete")).small().icon(Lucide::Trash)
+                    .label(i18n::tr_lang(lang, "Delete", "Hapus"))
+                    .disabled(!can_manage)
+                    .on_click(cx.listener(move |this, _, window, cx| this.confirm_caddy_delete(fname.clone(), window, cx))),
+            );
+        }
+        action_btns = action_btns.child(
+            Button::new("caddy-save").primary().small().icon(Lucide::Check).label("Validate, Save & Reload")
+                .disabled(!can_manage)
+                .on_click(cx.listener(|this, _, window, cx| this.caddy_save_and_reload(window, cx))),
+        );
+        let toolbar: AnyElement = if layout.is_narrow_stack() {
+            v_flex().w_full().min_w_0().gap_2().child(file_and_mode).child(action_btns).into_any_element()
+        } else {
+            h_flex().w_full().min_w_0().items_center().justify_between().gap_2().flex_wrap().child(file_and_mode).child(action_btns).into_any_element()
+        };
+        editor_panel = editor_panel.child(toolbar);
+
+        if let Some(notice) = &self.terminal().caddy.notice {
+            let color = if self.terminal().caddy.notice_is_error { cx.theme().red } else { cx.theme().green };
+            let icon = if self.terminal().caddy.notice_is_error { Lucide::TriangleAlert } else { Lucide::Check };
+            editor_panel = editor_panel.child(notice_row(icon, color, radius, notice.clone()));
+        }
+
+        if self.caddy_raw_mode {
+            editor_panel = editor_panel.child(
+                div().flex_1().min_h_0().w_full().rounded(radius).border_1().border_color(border)
+                    .child(gpui_kit::component::input::Editor::new(&self.caddy_raw_text)),
+            );
+        } else {
+            let mut form_scroll = v_flex().flex_1().min_h_0().w_full().gap_3().overflow_y_scrollbar();
+
+            form_scroll = form_scroll.child(
+                v_flex().gap_1()
+                    .child(div().text_xs().font_semibold().child(i18n::tr_lang(
+                        lang,
+                        "Domain / Site Address (comma-separated for multiple)",
+                        "Domain / Site Address (pisahkan dengan koma jika lebih dari satu)",
+                    )))
+                    .child(Input::new(&self.caddy_domains)),
+            );
+
+            let mut mode_row = h_flex().gap_2().items_center().flex_wrap();
+            for (idx, mode) in crate::caddy::SiteMode::ALL.into_iter().enumerate() {
+                mode_row = mode_row.child(
+                    Button::new(("caddy-site-mode", idx)).small()
+                        .selected(self.caddy_site_mode == mode)
+                        .label(mode.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.caddy_site_mode = mode;
+                            cx.notify();
+                        })),
+                );
+            }
+            form_scroll = form_scroll.child(
+                v_flex().gap_1()
+                    .child(div().text_xs().font_semibold().child(i18n::tr_lang(lang, "Configuration Type", "Tipe Konfigurasi")))
+                    .child(mode_row),
+            );
+
+            match self.caddy_site_mode {
+                crate::caddy::SiteMode::ReverseProxy => {
+                    form_scroll = form_scroll.child(
+                        v_flex().gap_1()
+                            .child(div().text_xs().font_semibold().child("Upstream Target (host:port)"))
+                            .child(Input::new(&self.caddy_upstream)),
+                    );
+                }
+                crate::caddy::SiteMode::StaticFiles => {
+                    form_scroll = form_scroll.child(
+                        v_flex().gap_2()
+                            .child(div().text_xs().font_semibold().child(i18n::tr_lang(lang, "Root Directory (absolute path on server)", "Root Directory (path absolut di server)")))
+                            .child(Input::new(&self.caddy_root_path))
+                            .child(
+                                Checkbox::new("caddy-spa-fallback").label("SPA Fallback (try_files {path} /index.html)")
+                                    .checked(self.caddy_spa_fallback)
+                                    .on_change(cx.listener(|this, val, _, cx| {
+                                        this.caddy_spa_fallback = *val;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                }
+                crate::caddy::SiteMode::Redirect => {
+                    form_scroll = form_scroll.child(
+                        v_flex().gap_2()
+                            .child(div().text_xs().font_semibold().child(i18n::tr_lang(lang, "Redirect Target URL", "Target URL Redirect")))
+                            .child(Input::new(&self.caddy_redirect_target))
+                            .child(
+                                Checkbox::new("caddy-redir-perm").label("Permanent Redirect (301)")
+                                    .checked(self.caddy_redirect_permanent)
+                                    .on_change(cx.listener(|this, val, _, cx| {
+                                        this.caddy_redirect_permanent = *val;
+                                        cx.notify();
+                                    })),
+                            ),
+                    );
+                }
+            }
+
+            if self.caddy_site_mode != crate::caddy::SiteMode::Redirect {
+                form_scroll = form_scroll.child(
+                    Checkbox::new("caddy-encode")
+                        .label(i18n::tr_lang(lang, "Enable compression (encode gzip zstd)", "Aktifkan kompresi (encode gzip zstd)"))
+                        .checked(self.caddy_encode)
+                        .on_change(cx.listener(|this, val, _, cx| {
+                            this.caddy_encode = *val;
+                            cx.notify();
+                        })),
+                );
+            }
+
+            let mut tls_row = h_flex().gap_2().items_center().flex_wrap();
+            for (idx, tls) in crate::caddy::TlsMode::ALL.into_iter().enumerate() {
+                tls_row = tls_row.child(
+                    Button::new(("caddy-tls", idx)).small()
+                        .selected(self.caddy_tls_mode == tls)
+                        .label(tls.label())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.caddy_tls_mode = tls;
+                            cx.notify();
+                        })),
+                );
+            }
+            let mut tls_section = v_flex().gap_2()
+                .child(div().text_xs().font_semibold().child(i18n::tr_lang(lang, "TLS / HTTPS Settings", "Pengaturan TLS / HTTPS")))
+                .child(tls_row);
+            if self.caddy_tls_mode == crate::caddy::TlsMode::Email {
+                tls_section = tls_section.child(Input::new(&self.caddy_tls_email));
+            }
+            form_scroll = form_scroll.child(tls_section);
+
+            form_scroll = form_scroll.child(
+                h_flex().pt_2().gap_2().items_center()
+                    .child(
+                        Button::new("caddy-preview-raw").small().icon(Lucide::FileCode)
+                            .label(i18n::tr_lang(lang, "Generate & Open in Raw Editor", "Generate & Buka di Raw Editor"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                match this.caddy_sync_form_to_raw(window, cx) {
+                                    Ok(_) => {
+                                        this.caddy_raw_mode = true;
+                                        this.terminal_mut().caddy.notice = None;
+                                    }
+                                    Err(err) => {
+                                        this.terminal_mut().caddy.notice = Some(err);
+                                        this.terminal_mut().caddy.notice_is_error = true;
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+            editor_panel = editor_panel.child(form_scroll);
+        }
+
+        let body_split: AnyElement = if stacked {
+            let show_sites = self.narrow_pane_open;
+            let sites_label = format!("{} ({sites_count})", i18n::tr_lang(lang, "Sites", "Sites"));
+            let editor_label: SharedString = selected_file.clone().unwrap_or_else(|| "Editor".to_string()).into();
+            let sites_btn = Button::new("caddy-tab-sites").small().flex_1().icon(Lucide::FolderOpen).label(sites_label);
+            let sites_btn = if show_sites { sites_btn.primary() } else { sites_btn.ghost() };
+            let editor_btn = Button::new("caddy-tab-editor").small().flex_1().icon(Lucide::FileCode).label(editor_label);
+            let editor_btn = if !show_sites { editor_btn.primary() } else { editor_btn.ghost() };
+            let switcher = div().w_full().px(layout.page_pad()).pt_2p5().child(
+                h_flex().w_full().min_w_0().gap_1().p_1().rounded(px(10.))
+                    .bg(cx.theme().background).border_1().border_color(border)
+                    .child(sites_btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.narrow_pane_open = true;
+                        cx.notify();
+                    })))
+                    .child(editor_btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.narrow_pane_open = false;
+                        cx.notify();
+                    }))),
+            );
+            v_flex().flex_1().min_h_0().w_full().min_w_0()
+                .child(switcher)
+                .child(if show_sites { site_list.into_any_element() } else { editor_panel.into_any_element() })
+                .into_any_element()
+        } else {
+            h_flex().flex_1().min_h_0().w_full().min_w_0()
+                .child(site_list)
+                .child(editor_panel)
+                .into_any_element()
+        };
+
+        v_flex().flex_1().min_h_0().size_full().min_w_0()
+            .child(header)
+            .child(body_split)
+            .into_any_element()
     }
 
     fn render_tools(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2007,27 +3080,31 @@ impl AwanApp {
         }
         let t = self.t();
         let lang = self.lang;
+        let layout = self.layout();
+        let pad = layout.page_pad();
         let muted = cx.theme().muted_foreground;
         let connected = self.terminal().connected;
         let can_manage = self.terminal().can_maintain();
 
-        let mut content = v_flex().w_full().p_4().gap_3().when(self.package_tab == 1, |content| content.size_full()).child(
-            h_flex().gap_3().items_center()
-                .child(div().text_xs().font_bold().text_color(if connected { cx.theme().green } else { muted })
-                    .child(if connected { t.live_badge } else { t.offline_badge }))
-                .child(Button::new("reload-packages").small().label(t.tools_reload_status).disabled(!can_manage)
+        let mut content = v_flex().w_full().min_w_0().p(pad).gap_3p5().when(self.package_tab == 1, |content| content.size_full()).child(
+            h_flex().w_full().min_w_0().gap_2p5().items_center().flex_wrap()
+                .child(status_pill(if connected { cx.theme().green } else { muted }, if connected { t.live_badge } else { t.offline_badge }, true))
+                .child(Button::new("reload-packages").small().outline().icon(Lucide::RefreshCw).label(t.tools_reload_status).disabled(!can_manage)
                     .on_click(cx.listener(|this, _, _, cx| { this.terminal_mut().refresh_packages(); cx.notify(); }))),
         );
 
         if !connected {
-            content = content.child(div().text_color(muted).child(t.tools_offline_hint));
-            let mut list = v_flex().gap_2();
+            content = content.child(div().text_xs().text_color(muted).child(t.tools_offline_hint));
+            let mut list = v_flex().w_full().min_w_0().gap_2();
             for app in crate::packages::Software::ALL {
                 list = list.child(
-                    h_flex().gap_2().items_center().p_2().rounded(cx.theme().radius).border_1().border_color(cx.theme().border)
-                        .child(div().flex_1().child(app.name()))
-                        .child(div().text_xs().text_color(muted).child(t.tools_unknown))
-                        .child(Button::new(SharedString::from(format!("install-{}", app.id()))).small().label(t.tools_install).disabled(true)),
+                    surface_card(cx).p_3().child(
+                        h_flex().w_full().min_w_0().gap_2p5().items_center().flex_wrap()
+                            .child(icon_tile(Lucide::Package, muted, 28.))
+                            .child(div().flex_1().min_w_0().text_sm().font_semibold().truncate().child(app.name()))
+                            .child(status_pill(muted, t.tools_unknown, false))
+                            .child(Button::new(SharedString::from(format!("install-{}", app.id()))).small().label(t.tools_install).disabled(true)),
+                    ),
                 );
             }
             content = content.child(list);
@@ -2035,22 +3112,24 @@ impl AwanApp {
         }
 
         if self.terminal().update_running {
-            content = content.child(div().text_color(cx.theme().yellow).child(i18n::maintenance_running(lang, &self.terminal().task_title)));
+            content = content.child(notice_row(Lucide::RefreshCw, cx.theme().yellow, px(8.), i18n::maintenance_running(lang, &self.terminal().task_title)));
         }
         if self.terminal().inventory_scanning {
-            content = content.child(div().text_color(muted).child(t.tools_scanning));
+            content = content.child(h_flex().gap_2().items_center()
+                .child(Spinner::new().small().color(cx.theme().blue))
+                .child(div().text_xs().text_color(muted).child(t.tools_scanning)));
         }
         if let Some(error) = &self.terminal().package_error {
-            content = content.child(div().text_color(cx.theme().red).child(error.clone()));
+            content = content.child(notice_row(Lucide::TriangleAlert, cx.theme().red, px(8.), error.clone()));
         }
         if let Some(result) = &self.terminal().update_result {
-            content = content.child(div().text_sm().child(result.clone()));
+            content = content.child(notice_row(Lucide::Info, cx.theme().blue, px(8.), result.clone()));
         }
 
         let Some(inventory) = self.terminal().inventory.as_ref() else { return content.into_any_element(); };
         content = content.child(div().text_xs().text_color(muted).child(i18n::inventory_summary(lang, &inventory.manager, inventory.packages.len())));
         content = content.child(
-            h_flex().gap_2()
+            h_flex().gap_2().flex_wrap()
                 .child(Button::new("tab-catalog").small().selected(self.package_tab == 0).label(t.tools_catalog_tab)
                     .on_click(cx.listener(|this, _, _, cx| { this.package_tab = 0; cx.notify(); })))
                 .child(Button::new("tab-installed").small().selected(self.package_tab == 1).label(t.tools_installed_tab)
@@ -2058,7 +3137,7 @@ impl AwanApp {
         );
 
         if self.package_tab == 0 {
-            let mut list = v_flex().gap_2();
+            let mut list = v_flex().w_full().min_w_0().gap_2p5();
             for app in crate::packages::Software::ALL {
                 let installed = app.installed(inventory);
                 let manual = installed.is_empty() && inventory.binaries.iter().any(|id| *id == app.id());
@@ -2069,34 +3148,67 @@ impl AwanApp {
                 } else {
                     (t.tools_status_not_installed, muted)
                 };
-                let mut card = v_flex().gap_2().p_3().rounded(cx.theme().radius).border_1().border_color(cx.theme().border);
-                let mut header = h_flex().gap_2().items_center()
-                    .child(div().text_sm().font_bold().flex_1().min_w_0().child(app.name()))
-                    .child(div().text_xs().text_color(status_color).child(status_label));
+                let mut card = surface_card(cx).gap_2().p_3p5();
+                let mut status_actions = h_flex().gap_2().items_center().flex_wrap()
+                    .child(status_pill(status_color, status_label, !installed.is_empty()));
                 if installed.is_empty() {
-                    header = header.child(
-                        Button::new(SharedString::from(format!("install-{}", app.id()))).small().label(t.tools_install).disabled(!can_manage || manual)
+                    status_actions = status_actions.child(
+                        Button::new(SharedString::from(format!("install-{}", app.id()))).small().primary().label(t.tools_install).disabled(!can_manage || manual)
                             .on_click(cx.listener(move |this, _, window, cx| this.confirm_install(app, window, cx))),
                     );
                 }
+                let header: AnyElement = if layout.is_narrow_stack() {
+                    v_flex().w_full().min_w_0().gap_2()
+                        .child(h_flex().w_full().min_w_0().gap_2().items_center()
+                            .child(icon_tile(Lucide::Package, status_color, 28.))
+                            .child(div().flex_1().min_w_0().text_sm().font_bold().truncate().child(app.name())))
+                        .child(status_actions)
+                        .into_any_element()
+                } else {
+                    h_flex().w_full().min_w_0().gap_2p5().items_center()
+                        .child(icon_tile(Lucide::Package, status_color, 30.))
+                        .child(div().text_sm().font_bold().flex_1().min_w_0().truncate().child(app.name()))
+                        .child(status_actions)
+                        .into_any_element()
+                };
                 card = card.child(header);
                 card = card.child(div().text_xs().text_color(muted).child(app.description()));
                 for package in &installed {
                     let name = package.name.clone();
-                    card = card.child(
-                        h_flex().gap_2().items_center()
-                            .child(div().text_xs().font_family("monospace").flex_1().child(format!("{} · {}", package.name, package.version)))
-                            .child(
-                                solid_danger(Button::new(SharedString::from(format!("uninstall-{name}"))).small()).label(t.tools_uninstall).disabled(!can_manage)
-                                    .on_click(cx.listener(move |this, _, window, cx| this.confirm_uninstall(name.clone(), window, cx))),
-                            ),
-                    );
+                    let label_el = div().text_xs().font_family("monospace").flex_1().min_w_0().truncate().child(format!("{} · {}", package.name, package.version));
+                    let uninstall_btn = solid_danger(Button::new(SharedString::from(format!("uninstall-{name}"))).small()).label(t.tools_uninstall).disabled(!can_manage)
+                        .on_click(cx.listener(move |this, _, window, cx| this.confirm_uninstall(name.clone(), window, cx)));
+                    let pkg_row: AnyElement = if layout.content_w < 420.0 {
+                        v_flex().w_full().min_w_0().gap_1p5().px_2p5().py_2().rounded(px(8.)).bg(cx.theme().muted.opacity(0.35))
+                            .child(label_el)
+                            .child(h_flex().child(uninstall_btn))
+                            .into_any_element()
+                    } else {
+                        h_flex().w_full().min_w_0().gap_2().items_center().px_2p5().py_1p5().rounded(px(8.)).bg(cx.theme().muted.opacity(0.35))
+                            .child(label_el)
+                            .child(uninstall_btn)
+                            .into_any_element()
+                    };
+                    card = card.child(pkg_row);
                 }
                 if manual {
                     card = card.child(div().text_xs().text_color(muted).child(t.tools_manual_detect_note));
                 }
                 if app == crate::packages::Software::Nginx && (!installed.is_empty() || manual) {
                     card = card.child(self.render_nginx_sites(&inventory.nginx_sites, can_manage, cx));
+                }
+                if app == crate::packages::Software::Caddy && (!installed.is_empty() || manual) {
+                    card = card.child(
+                        h_flex().pt_1().child(
+                            Button::new("apps-open-caddy").small().icon(Lucide::Settings2)
+                                .label(i18n::tr_lang(lang, "Manage Caddy Sites", "Kelola Caddy Sites"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.page = Page::Caddy;
+                                    let _ = this.terminal_mut().request_caddy(crate::caddy::Request::List);
+                                    cx.notify();
+                                })),
+                        ),
+                    );
                 }
                 list = list.child(card);
             }
@@ -2118,32 +3230,40 @@ impl AwanApp {
             let entity = cx.entity();
             let uninstall = t.tools_uninstall;
             let divider = cx.theme().border;
+            let compact_pkgs = layout.content_w < 420.0;
+            let version_w = if layout.content_w < 540.0 { px(108.) } else { px(200.) };
+            let btn_w = if layout.content_w < 540.0 { px(80.) } else { px(96.) };
             let list = uniform_list("installed-packages", count, move |range, _, _| {
                 range.filter_map(|index| rows.get(index).cloned()).map(|(name, version)| {
                     let entity = entity.clone();
                     let target = name.to_string();
-                    // `w_full`: list items are sized to their content by
-                    // default, which left the columns ragged; fixed-width
-                    // version/button columns then line up on every row.
-                    h_flex().w_full().h(px(36.)).gap_3().items_center().text_xs().px_2()
-                        .border_b_1().border_color(divider)
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .child(div().w(px(200.)).flex_shrink_0().font_family("monospace").text_color(muted).truncate().child(version))
-                        .child(div().w(px(96.)).flex_shrink_0().flex().justify_end().child(
-                            solid_danger(Button::new(SharedString::from(format!("uninstall-{name}"))).small()).label(uninstall).disabled(!can_manage)
-                                .on_click(move |_, window, cx| entity.update(cx, |this, cx| this.confirm_uninstall(target.clone(), window, cx))),
-                        ))
+                    let uninstall_btn = solid_danger(Button::new(SharedString::from(format!("uninstall-{name}"))).small()).label(uninstall).disabled(!can_manage)
+                        .on_click(move |_, window, cx| entity.update(cx, |this, cx| this.confirm_uninstall(target.clone(), window, cx)));
+                    if compact_pkgs {
+                        h_flex().w_full().h(px(46.)).gap_2().items_center().text_xs().px_2p5()
+                            .border_b_1().border_color(divider)
+                            .child(v_flex().flex_1().min_w_0().gap_0()
+                                .child(div().font_medium().truncate().child(name.clone()))
+                                .child(div().font_family("monospace").text_color(muted).truncate().child(version)))
+                            .child(div().flex_shrink_0().child(uninstall_btn))
+                    } else {
+                        h_flex().w_full().h(px(36.)).gap_2p5().items_center().text_xs().px_2p5()
+                            .border_b_1().border_color(divider)
+                            .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                            .child(div().w(version_w).flex_shrink_0().font_family("monospace").text_color(muted).truncate().child(version))
+                            .child(div().w(btn_w).flex_shrink_0().flex().justify_end().child(uninstall_btn))
+                    }
                 }).collect::<Vec<_>>()
             })
             .size_full()
             .track_scroll(&self.package_list_scroll);
-            let header = h_flex().w_full().h(px(32.)).flex_shrink_0().gap_3().items_center().px_2().text_xs().font_bold().text_color(muted)
+            let header = h_flex().w_full().h(px(32.)).flex_shrink_0().gap_2p5().items_center().px_2p5().text_xs().font_bold().text_color(muted)
                 .bg(cx.theme().muted).border_b_1().border_color(divider)
                 .child(div().flex_1().min_w_0().child(t.tools_column_package))
-                .child(div().w(px(200.)).flex_shrink_0().child(t.tools_column_version))
-                .child(div().w(px(96.)).flex_shrink_0());
+                .when(!compact_pkgs, |row| row.child(div().w(version_w).flex_shrink_0().child(t.tools_column_version)))
+                .child(div().w(btn_w).flex_shrink_0());
             content = content.child(
-                v_flex().flex_1().min_h_0().w_full().rounded(cx.theme().radius).border_1().border_color(divider).overflow_hidden()
+                surface_card(cx).flex_1().min_h_0().w_full()
                     .child(header)
                     .child(
                         div().relative().flex_1().min_h_0().w_full()
@@ -2509,6 +3629,7 @@ impl AwanApp {
                 self.editor_saving = false;
                 self.explorer_browsing = false;
                 self.editor_message = None;
+                self.narrow_pane_open = false;
             }
             Err(error) => { self.editor_message = Some(error); self.editor_failed = true; }
         }
@@ -3417,25 +4538,33 @@ impl AwanApp {
             // Live: the account line updates once the background check and
             // any wizard steps finish, without reopening this dialog.
             let account = git_account_line(&entity, t, lang, cx);
-            // An HTTPS GitHub/GitLab URL bypasses the SSH login entirely, so
-            // offer its SSH form as the user types instead of letting the
-            // clone fail with "could not read Username".
+            // Only Git SSH URLs are allowed; if an HTTPS GitHub/GitLab URL is
+            // pasted, show a warning and offer a one-click conversion to SSH.
             let typed_url = url_input.read(cx).value().to_string();
-            let ssh_suggestion = crate::packages::https_to_ssh_url(&typed_url).map(|ssh_url| {
-                let border = cx.theme().border;
-                let radius = cx.theme().radius;
+            let trimmed_url = typed_url.trim();
+            let url_valid = crate::packages::valid_git_url(trimmed_url);
+            let danger = cx.theme().danger;
+            let radius = cx.theme().radius;
+            let url_warning: Option<AnyElement> = if trimmed_url.is_empty() || url_valid {
+                None
+            } else if let Some(ssh_url) = crate::packages::https_to_ssh_url(trimmed_url) {
                 let input = url_input.clone();
                 let replacement = ssh_url.clone();
-                v_flex().gap_2().p_2().rounded(radius).border_1().border_color(border)
-                    .child(icon_note(Lucide::Info, muted, t.git_clone_https_hint))
-                    .child(div().text_xs().font_family("monospace").child(ssh_url))
-                    .child(
-                        Button::new("git-clone-use-ssh").small().icon(Lucide::KeyRound).label(t.git_clone_use_ssh)
-                            .on_click(move |_, window, cx| {
-                                input.update(cx, |state, cx| state.set_value(replacement.clone(), window, cx));
-                            }),
-                    )
-            });
+                Some(
+                    v_flex().gap_2().p_2().rounded(radius).border_1().border_color(danger)
+                        .child(icon_note(Lucide::TriangleAlert, danger, t.git_clone_https_hint))
+                        .child(div().text_xs().font_family("monospace").child(ssh_url))
+                        .child(
+                            Button::new("git-clone-use-ssh").small().primary().icon(Lucide::KeyRound).label(t.git_clone_use_ssh)
+                                .on_click(move |_, window, cx| {
+                                    input.update(cx, |state, cx| state.set_value(replacement.clone(), window, cx));
+                                }),
+                        )
+                        .into_any_element(),
+                )
+            } else {
+                Some(notice_row(Lucide::TriangleAlert, danger, radius, t.git_clone_invalid_url).into_any_element())
+            };
             let entity = entity.clone();
             let parent = parent.clone();
             dialog
@@ -3448,7 +4577,7 @@ impl AwanApp {
                                 .child(Field::new().label(t.git_clone_url_label).child(Input::new(&url_input)))
                                 .child(Field::new().label(t.git_clone_dir_label).child(Input::new(&dir_input))),
                         )
-                        .children(ssh_suggestion)
+                        .children(url_warning)
                         .child(div().text_xs().text_color(muted).child(t.git_clone_note)),
                 )
                 .footer(
@@ -3456,7 +4585,7 @@ impl AwanApp {
                         .gap_2()
                         .child(gpui_kit::component::dialog::DialogClose::new().child(Button::new("git-clone-cancel").label(t.fs_dialog_cancel)))
                         .child(gpui_kit::component::dialog::DialogAction::new().child(
-                            Button::new("git-clone-submit").primary().icon(Lucide::GitBranch).label(t.git_clone_submit).on_click(move |_, window, cx| {
+                            Button::new("git-clone-submit").primary().icon(Lucide::GitBranch).label(t.git_clone_submit).disabled(!url_valid).on_click(move |_, window, cx| {
                                 entity.update(cx, |this, cx| this.submit_git_clone(parent.clone(), cx));
                                 window.close_dialog(cx);
                             }),
@@ -3903,8 +5032,8 @@ impl AwanApp {
                 .child(Icon::new(Lucide::Mail).small().text_color(muted))
                 .child(div().text_sm().font_bold().child(i18n::stalwart_heading(lang, &container))))
             .child(div().text_xs().text_color(muted).child(t.stalwart_hostname_label))
-            .child(h_flex().gap_2().items_center()
-                .child(div().w(px(320.)).child(Input::new(&self.stalwart_hostname)))
+            .child(h_flex().gap_2().items_center().flex_wrap()
+                .child(div().flex_1().min_w(px(180.)).max_w(px(320.)).child(Input::new(&self.stalwart_hostname)))
                 .child(Button::new("stalwart-check").small().primary().icon(Lucide::RefreshCw).label(t.stalwart_check).disabled(state.busy)
                     .on_click(cx.listener(|this, _, _, cx| this.run_stalwart_check(cx))))
                 .when(state.busy, |row| row.child(Spinner::new().small().color(muted)).child(div().text_xs().text_color(muted).child(t.stalwart_checking))))
@@ -4140,6 +5269,7 @@ impl AwanApp {
 
     fn db_open_page(&mut self, db: String, table: crate::docker_db::Table, offset: usize, cx: &mut Context<Self>) {
         self.db_tab = 0;
+        self.narrow_pane_open = false;
         let is_same_table = self.terminal().db_browser.selected.as_ref().is_some_and(|(sel_db, sel_table)| sel_db == &db && sel_table.same(&table));
         if !is_same_table {
             self.terminal_mut().db_browser.sort = None;
@@ -4600,31 +5730,61 @@ impl AwanApp {
             .child(tabs)
             .child(div().flex_1().min_h_0().min_w_0().w_full().child(if self.db_tab == 0 { data } else { sql_panel }));
 
-        let mut content = v_flex().size_full().p_4().gap_3().child(header);
+        let layout = self.layout();
+        let pad = layout.page_pad();
+        let stacked = layout.split_stacked();
+        let mut content = v_flex().size_full().min_w_0().p(pad).gap_3().child(header);
         if let Some(error) = browser.error.as_ref().or(if self.db_tab == 0 { browser.sql_error.as_ref() } else { None }) {
             content = content.child(notice_row(Lucide::TriangleAlert, red, radius, error.clone()));
         }
-        content = content.child(
-            div().flex_1().min_h_0().w_full().child(
-                h_resizable("db-browser-split")
-                    .child(resizable_panel().size(px(280.)).size_range(px(200.)..px(520.)).child(
-                        div().size_full().rounded(radius).border_1().border_color(border).overflow_y_scrollbar().child(tree),
-                    ))
-                    // `min_w_0` lets the panel be narrower than a wide
-                    // table, so the table scrolls inside it instead of
-                    // being cut off at the edge.
-                    .child(resizable_panel().child(
-                        div().size_full().min_w_0().rounded(radius).border_1().border_color(border).overflow_hidden().child(right),
-                    )),
-            ),
-        );
+        if stacked {
+            let show_tree = self.narrow_pane_open;
+            let data_label: SharedString = browser.selected.as_ref()
+                .map(|(_, tbl)| tbl.name.clone().into())
+                .unwrap_or_else(|| SharedString::from(i18n::tr_lang(lang, "Data & SQL", "Data & SQL")));
+            let tree_btn = Button::new("db-tab-pane-tree").small().flex_1().icon(Lucide::Database)
+                .label(i18n::tr_lang(lang, "Databases", "Database"));
+            let tree_btn = if show_tree { tree_btn.primary() } else { tree_btn.ghost() };
+            let data_btn = Button::new("db-tab-pane-data").small().flex_1().icon(Lucide::Table).label(data_label);
+            let data_btn = if !show_tree { data_btn.primary() } else { data_btn.ghost() };
+
+            let switcher = h_flex().w_full().min_w_0().gap_1().p_1().rounded(px(10.))
+                .bg(cx.theme().background).border_1().border_color(border)
+                .child(tree_btn.on_click(cx.listener(|this, _, _, cx| {
+                    this.narrow_pane_open = true;
+                    cx.notify();
+                })))
+                .child(data_btn.on_click(cx.listener(|this, _, _, cx| {
+                    this.narrow_pane_open = false;
+                    cx.notify();
+                })));
+
+            let active_pane: AnyElement = if show_tree {
+                surface_card(cx).flex_1().min_h_0().w_full().overflow_y_scrollbar().child(tree).into_any_element()
+            } else {
+                surface_card(cx).flex_1().min_h_0().w_full().child(right).into_any_element()
+            };
+            content = content.child(switcher).child(active_pane);
+        } else {
+            content = content.child(
+                div().flex_1().min_h_0().w_full().child(
+                    h_resizable("db-browser-split")
+                        .child(resizable_panel().size(px(264.)).size_range(px(190.)..px(520.)).child(
+                            surface_card(cx).size_full().overflow_y_scrollbar().child(tree),
+                        ))
+                        .child(resizable_panel().child(
+                            surface_card(cx).size_full().child(right),
+                        )),
+                ),
+            );
+        }
         if let Some(output) = self.render_docker_output(cx) {
             content = content.child(output);
         }
         content.into_any_element()
     }
 
-    fn render_docker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_docker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.t();
         let lang = self.lang;
         let muted = cx.theme().muted_foreground;
@@ -4645,9 +5805,16 @@ impl AwanApp {
         let revision = self.terminal().docker.revision;
         if revision != self.docker_seen_revision {
             self.docker_seen_revision = revision;
-            self.docker_output_scroll.scroll_to_bottom();
+            let text = if self.terminal().docker.output.is_empty() {
+                t.docker_no_output.to_string()
+            } else {
+                self.terminal().docker.output.clone()
+            };
+            self.docker_output_editor.update(cx, |state, cx| {
+                state.set_value(&text, window, cx);
+            });
         }
-        let mut tabs = h_flex().gap_1();
+        let mut tabs = h_flex().w_full().min_w_0().gap_1().flex_wrap();
         for (value, label, icon) in [(0u8, t.docker_tab_containers, Lucide::Container), (1, t.docker_tab_images, Lucide::Layers), (2, t.docker_tab_volumes, Lucide::HardDrive)] {
             tabs = tabs.child(Button::new(SharedString::from(format!("docker-tab-{value}"))).small().icon(icon).label(label)
                 .selected(self.docker_tab == value)
@@ -4671,17 +5838,19 @@ impl AwanApp {
         let stats = docker.stats.clone();
         let needle = self.docker_search.read(cx).value().trim().to_lowercase();
 
-        let mut header = h_flex().w_full().gap_2().items_center().flex_wrap()
-            .child(div().text_xs().font_bold().text_color(cx.theme().green).child(t.live_badge))
-            .child(Button::new("docker-refresh").small().icon(Lucide::RefreshCw).label(t.live_reload).disabled(listing)
+        let layout = self.layout();
+        let pad = layout.page_pad();
+        let mut header = h_flex().w_full().min_w_0().gap_2().items_center().flex_wrap()
+            .child(status_pill(cx.theme().green, t.live_badge, true))
+            .child(Button::new("docker-refresh").small().outline().icon(Lucide::RefreshCw).label(t.live_reload).disabled(listing)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.terminal_mut().request_docker_list();
                     this.terminal_mut().request_docker_stats();
                     cx.notify();
                 })))
             .when(listing || docker.stats_loading, |row| row.child(Spinner::new().small().color(muted)))
-            .child(div().w(px(260.)).child(Input::new(&self.docker_search)))
-            .child(Button::new("docker-network").small().icon(Lucide::Network).label(t.docker_network_create).disabled(busy)
+            .child(div().flex_1().min_w(px(160.)).max_w(px(280.)).child(Input::new(&self.docker_search)))
+            .child(Button::new("docker-network").small().outline().icon(Lucide::Network).label(t.docker_network_create).disabled(busy)
                 .tooltip(t.docker_network_tooltip)
                 .on_click(cx.listener(|this, _, window, cx| this.open_docker_network_dialog(window, cx))));
         if let Some(containers) = &docker.containers {
@@ -4718,7 +5887,8 @@ impl AwanApp {
                     .child(notice_row(Lucide::CircleAlert, cx.theme().yellow, radius, t.docker_permission_hint))
                     .child(h_flex().child(Button::new("docker-setup-group").small().icon(Lucide::KeyRound).label(t.docker_permission_setup)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.run_in_terminal("sudo usermod -aG docker \"$USER\" && echo 'Akses Docker siap. Klik Muat ulang di halaman Docker.'".into(), window, cx);
+                            let msg = i18n::tr_lang(this.lang, "Docker access is ready. Click Reload on the Docker page.", "Akses Docker siap. Klik Muat ulang di halaman Docker.");
+                            this.run_in_terminal(format!("sudo usermod -aG docker \"$USER\" && echo '{msg}'"), window, cx);
                         })))),
             );
         } else if let Some(error) = &docker.list_error {
@@ -4767,7 +5937,7 @@ impl AwanApp {
         }
 
         let output = self.render_docker_output(cx);
-        v_flex().size_full().p_4().gap_3()
+        v_flex().size_full().min_w_0().p(pad).gap_3()
             .child(tabs)
             .child(header)
             .child(usage_bar)
@@ -4797,11 +5967,14 @@ impl AwanApp {
         let needle = self.docker_search.read(cx).value().trim().to_lowercase();
         let matches = |values: &[&str]| needle.is_empty() || values.iter().any(|value| value.to_lowercase().contains(&needle));
 
-        let mut header = h_flex().w_full().gap_2().items_center().flex_wrap()
-            .child(Button::new("docker-res-refresh").small().icon(Lucide::RefreshCw).label(t.live_reload).disabled(loading)
+        let layout = self.layout();
+        let pad = layout.page_pad();
+        let stack_res_row = layout.is_narrow_stack();
+        let mut header = h_flex().w_full().min_w_0().gap_2().items_center().flex_wrap()
+            .child(Button::new("docker-res-refresh").small().outline().icon(Lucide::RefreshCw).label(t.live_reload).disabled(loading)
                 .on_click(cx.listener(|this, _, _, cx| { this.terminal_mut().request_docker_resources(); cx.notify(); })))
             .when(loading, |row| row.child(Spinner::new().small().color(muted)))
-            .child(div().w(px(260.)).child(Input::new(&self.docker_search)));
+            .child(div().when(layout.is_ultra_narrow(), |d| d.w_full()).when(!layout.is_ultra_narrow(), |d| d.flex_1().min_w(px(140.)).max_w(px(280.))).child(Input::new(&self.docker_search)));
         header = if volumes_tab {
             header
                 .child(Button::new("docker-volume-create").small().icon(Lucide::Plus).label(t.docker_volume_create).disabled(busy)
@@ -4830,7 +6003,8 @@ impl AwanApp {
                     .child(notice_row(Lucide::CircleAlert, cx.theme().yellow, radius, t.docker_permission_hint))
                     .child(h_flex().child(Button::new("docker-res-setup-group").small().icon(Lucide::KeyRound).label(t.docker_permission_setup)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.run_in_terminal("sudo usermod -aG docker \"$USER\" && echo 'Akses Docker siap. Klik Muat ulang di halaman Docker.'".into(), window, cx);
+                            let msg = i18n::tr_lang(this.lang, "Docker access is ready. Click Reload on the Docker page.", "Akses Docker siap. Klik Muat ulang di halaman Docker.");
+                            this.run_in_terminal(format!("sudo usermod -aG docker \"$USER\" && echo '{msg}'"), window, cx);
                         })))),
             );
         } else if let Some(error) = &docker.resources_error {
@@ -4875,7 +6049,12 @@ impl AwanApp {
                         .child(Button::new(("volume-remove", index)).small().ghost().icon(Lucide::Trash).disabled(busy || in_use)
                             .tooltip(if in_use { i18n::docker_in_use_delete(lang, &volume.used_by) } else { t.docker_volume_remove.to_string() })
                             .on_click(cx.listener(move |this, _, window, cx| this.confirm_docker_action(remove.clone(), window, cx))));
-                    list = list.child(h_flex().w_full().gap_3().items_start().p_2().rounded(radius).bg(row_bg).child(details).child(actions));
+                    let row_el: AnyElement = if stack_res_row {
+                        v_flex().w_full().min_w_0().gap_2().p_2p5().rounded(radius).bg(row_bg).child(details).child(actions).into_any_element()
+                    } else {
+                        h_flex().w_full().min_w_0().gap_3().items_start().p_2().rounded(radius).bg(row_bg).child(details).child(actions).into_any_element()
+                    };
+                    list = list.child(row_el);
                 }
             }
             Some(resources) => {
@@ -4908,13 +6087,18 @@ impl AwanApp {
                     actions = actions.child(Button::new(("image-remove", index)).small().ghost().icon(Lucide::Trash).disabled(busy || in_use)
                         .tooltip(if in_use { i18n::docker_in_use_delete(lang, &image.used_by) } else { t.docker_image_remove.to_string() })
                         .on_click(cx.listener(move |this, _, window, cx| this.confirm_docker_action(remove.clone(), window, cx))));
-                    list = list.child(h_flex().w_full().gap_3().items_start().p_2().rounded(radius).bg(row_bg).child(details).child(actions));
+                    let row_el: AnyElement = if stack_res_row {
+                        v_flex().w_full().min_w_0().gap_2().p_2p5().rounded(radius).bg(row_bg).child(details).child(actions).into_any_element()
+                    } else {
+                        h_flex().w_full().min_w_0().gap_3().items_start().p_2().rounded(radius).bg(row_bg).child(details).child(actions).into_any_element()
+                    };
+                    list = list.child(row_el);
                 }
             }
         }
 
         let output = self.render_docker_output(cx);
-        v_flex().size_full().p_4().gap_3()
+        v_flex().size_full().min_w_0().p(pad).gap_3()
             .child(tabs)
             .child(header)
             .child(summary)
@@ -4928,12 +6112,11 @@ impl AwanApp {
     fn render_docker_group(&self, containers: &[crate::docker::Container], busy: bool, stats: Option<&crate::docker::Stats>, cx: &mut Context<Self>) -> AnyElement {
         let t = self.t();
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let radius = cx.theme().radius;
+        let cyan = cx.theme().cyan;
         let project = containers.iter().find_map(|c| c.project());
-        let mut card = v_flex().w_full().gap_2().p_3().rounded(radius).border_1().border_color(border);
-        let mut title = h_flex().w_full().gap_2().items_center().flex_wrap()
-            .child(Icon::new(if project.is_some() { Lucide::Layers } else { Lucide::Container }).small().text_color(muted))
+        let mut card = surface_card(cx).gap_2p5().p_3p5();
+        let mut title = h_flex().w_full().min_w_0().gap_2().items_center().flex_wrap()
+            .child(icon_tile(if project.is_some() { Lucide::Layers } else { Lucide::Container }, cyan, 26.))
             .child(div().text_sm().font_bold().child(match &project {
                 Some(project) => project.name.clone(),
                 None if containers[0].project.is_empty() => t.docker_standalone.to_string(),
@@ -5046,10 +6229,20 @@ impl AwanApp {
                 );
             }
         }
-        h_flex().w_full().gap_3().items_start().p_2().rounded(theme.radius).bg(theme.muted.opacity(0.35))
-            .child(details)
-            .child(actions)
-            .into_any_element()
+        let stacked_row = self.layout().content_w < 540.0;
+        let row_bg = theme.muted.opacity(0.32);
+        let row_border = theme.border.opacity(0.6);
+        if stacked_row {
+            v_flex().w_full().min_w_0().gap_2().p_2p5().rounded(px(9.)).bg(row_bg).border_1().border_color(row_border)
+                .child(details)
+                .child(actions)
+                .into_any_element()
+        } else {
+            h_flex().w_full().min_w_0().gap_3().items_start().p_2p5().rounded(px(9.)).bg(row_bg).border_1().border_color(row_border)
+                .child(details)
+                .child(actions)
+                .into_any_element()
+        }
     }
 
     /// Docked output of the current/last action; hidden until one runs.
@@ -5063,12 +6256,32 @@ impl AwanApp {
             .child(Icon::new(Lucide::SquareTerminal).small().text_color(muted))
             .child(div().flex_1().min_w_0().text_xs().font_family("monospace").truncate().child(docker.title.clone()));
         bar = match &docker.result {
-            // Logs only stream, so Close stops them and hides the panel.
-            _ if docker.running && docker.follow => bar
-                .child(Spinner::new().small().color(muted))
-                .child(div().text_xs().text_color(muted).child(t.docker_following))
-                .child(Button::new("docker-close-logs").small().icon(Lucide::X).label(t.docker_close)
-                    .on_click(cx.listener(|this, _, _, cx| { this.terminal_mut().close_docker_output(); cx.notify(); }))),
+            // Logs: tampilkan toggle switch Follow (ON/OFF) dan tombol Close.
+            _ if docker.follow && docker.log_container.is_some() => {
+                let is_following = docker.running && !docker.stopping;
+                let container = docker.log_container.clone().unwrap_or_default();
+                let toggle_color = if is_following { theme.green } else { theme.muted_foreground };
+                let toggle_track = h_flex().flex_none().w(px(32.)).h(px(16.)).p(px(2.)).rounded(px(8.))
+                    .bg(toggle_color)
+                    .when(is_following, |track| track.justify_end())
+                    .child(div().size(px(12.)).rounded(px(6.)).bg(white()));
+                let follow_toggle = h_flex().id("docker-follow-toggle").gap_2().items_center().cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.terminal().docker.running {
+                            this.terminal_mut().stop_docker();
+                        } else if !container.is_empty() {
+                            let _ = this.terminal_mut().run_docker(crate::docker::Action::Logs(container.clone()));
+                        }
+                        cx.notify();
+                    }))
+                    .when(is_following, |row| row.child(Spinner::new().small().color(muted)))
+                    .child(div().text_xs().font_semibold().text_color(toggle_color)
+                        .child(if is_following { t.docker_following } else { "Follow: Off" }))
+                    .child(toggle_track);
+                bar.child(follow_toggle)
+                    .child(Button::new("docker-close-logs").small().icon(Lucide::X).label(t.docker_close)
+                        .on_click(cx.listener(|this, _, _, cx| { this.terminal_mut().close_docker_output(); cx.notify(); })))
+            }
             _ if docker.running => bar
                 .child(Spinner::new().small().color(muted))
                 .child(div().text_xs().text_color(muted).child(match (docker.stopping, docker.downloaded) {
@@ -5089,21 +6302,27 @@ impl AwanApp {
             Some(Err(error)) => bar.child(div().max_w(px(360.)).text_xs().text_color(theme.red).truncate().child(error.clone())),
             None => bar,
         };
-        if !docker.running {
+        if !docker.output.is_empty() {
+            let copied = docker.output.clone();
+            bar = bar.child(
+                Button::new("docker-copy-output").small().ghost().icon(Lucide::Copy).label("Copy")
+                    .on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copied.clone()))),
+            );
+        }
+        if !docker.running && !(docker.follow && docker.log_container.is_some()) {
             bar = bar.child(Button::new("docker-clear-output").small().ghost().icon(Lucide::X).tooltip(t.docker_close_output)
                 .on_click(cx.listener(|this, _, _, cx| { this.terminal_mut().close_docker_output(); cx.notify(); })));
         }
-        let text = if docker.output.is_empty() { t.docker_no_output.to_string() } else { docker.output.clone() };
         Some(
             v_flex().w_full().h(px(300.)).flex_shrink_0().gap_2().p_3().rounded(theme.radius).border_1().border_color(theme.border).bg(theme.secondary)
                 .child(bar)
                 .child(
-                    div().relative().flex_1().min_h_0().w_full()
+                    div().flex_1().min_h_0().w_full().rounded(theme.radius).border_1().border_color(theme.border).overflow_hidden()
                         .child(
-                            div().id("docker-output").size_full().overflow_y_scroll().track_scroll(&self.docker_output_scroll)
-                                .child(div().w_full().text_xs().font_family("monospace").text_color(if docker.output.is_empty() { muted } else { theme.foreground }).child(text)),
-                        )
-                        .vertical_scrollbar(&self.docker_output_scroll),
+                            gpui_kit::component::input::Editor::new(&self.docker_output_editor)
+                                .font_family(theme.mono_font_family.clone())
+                                .h_full(),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -5233,13 +6452,55 @@ impl AwanApp {
 
         let panel = self.render_explorer_panel(cx);
         let document = self.render_editor_document(online, host.as_deref(), window, cx);
+        let layout = self.layout();
+        let pad = layout.page_pad();
+        let lang = self.lang;
 
-        v_flex().size_full().p_4().gap_3()
+        if layout.split_stacked() {
+            let show_explorer = self.narrow_pane_open;
+            let dirty = !self.editor_path.is_empty() && self.editor_text.read(cx).value().to_string() != self.editor_original;
+            let editor_tab_label: SharedString = if self.editor_path.is_empty() {
+                i18n::tr_lang(lang, "Editor", "Editor").into()
+            } else {
+                let fname = self.editor_path.rsplit('/').next().unwrap_or(&self.editor_path);
+                if dirty { format!("{fname} •").into() } else { fname.to_string().into() }
+            };
+            let explorer_btn = Button::new("editor-tab-explorer").small().flex_1().icon(Lucide::FolderTree).label(self.t().editor_explorer_heading);
+            let explorer_btn = if show_explorer { explorer_btn.primary() } else { explorer_btn.ghost() };
+            let editor_btn = Button::new("editor-tab-document").small().flex_1().icon(Lucide::FileCode).label(editor_tab_label);
+            let editor_btn = if !show_explorer { editor_btn.primary() } else { editor_btn.ghost() };
+
+            let switcher = h_flex().w_full().min_w_0().gap_1().p_1().rounded(px(10.))
+                .bg(cx.theme().background).border_1().border_color(cx.theme().border)
+                .child(explorer_btn.on_click(cx.listener(|this, _, _, cx| {
+                    this.narrow_pane_open = true;
+                    cx.notify();
+                })))
+                .child(editor_btn.on_click(cx.listener(|this, _, _, cx| {
+                    this.narrow_pane_open = false;
+                    cx.notify();
+                })));
+
+            let active_view: AnyElement = if show_explorer {
+                surface_card(cx).flex_1().min_h_0().w_full().overflow_y_scrollbar().child(panel).into_any_element()
+            } else {
+                div().flex_1().min_h_0().min_w_0().w_full().child(document).into_any_element()
+            };
+
+            return v_flex().size_full().min_w_0().p(pad).gap_2p5()
+                .child(switcher)
+                .child(active_view)
+                .into_any_element();
+        }
+
+        v_flex().size_full().min_w_0().p(pad).gap_3()
             .child(
-                div().flex_1().min_h_0().w_full().child(
+                div().flex_1().min_h_0().min_w_0().w_full().child(
                     h_resizable("file-editor-split")
-                        .child(resizable_panel().size(px(320.)).size_range(px(220.)..px(560.)).child(v_flex().h_full().overflow_y_scrollbar().child(panel)))
-                        .child(resizable_panel().child(div().flex_1().min_w_0().h_full().child(document))),
+                        .child(resizable_panel().size(px(300.)).size_range(px(210.)..px(540.)).child(
+                            surface_card(cx).h_full().overflow_y_scrollbar().child(panel),
+                        ))
+                        .child(resizable_panel().child(div().flex_1().min_w_0().h_full().pl_2().child(document))),
                 ),
             )
             .into_any_element()
@@ -5251,7 +6512,7 @@ impl AwanApp {
         let border = cx.theme().border;
         let radius = cx.theme().radius;
         if !self.terminal().connected {
-            return div().w_full().p_4().rounded(radius).border_1().border_color(border)
+            return div().w_full().p_4()
                 .child(
                     Empty::new().header(
                         EmptyHeader::new()
@@ -5353,7 +6614,7 @@ impl AwanApp {
         // as tall as the column) stretches the panel down to the bottom, so
         // the blank space under the tree is part of the clickable tree area.
         // A percentage height (`min_h_full`) does not resolve there.
-        let mut panel = v_flex().w_full().flex_1().gap_3().p_3().rounded(radius).border_1().border_color(border)
+        let mut panel = v_flex().w_full().flex_1().gap_3().p_3()
             .child(header).child(root_row)
             .child(toolbar)
             .child(search_row).child(hidden_row);
@@ -5665,9 +6926,12 @@ impl AwanApp {
         let search_open = self.editor_text.read(cx).search_session().open;
 
         // Group left: Input path, reload button, status chip, byte count, and busy spinner.
-        let mut left = h_flex().items_center().gap_2().flex_1().min_w(px(240.))
+        let narrow_editor = self.layout().content_w < 540.0;
+        let mut left = h_flex().items_center().gap_2().min_w_0().flex_wrap()
+            .when(narrow_editor, |el| el.w_full())
+            .when(!narrow_editor, |el| el.flex_1())
             .child(
-                div().flex_1().min_w(px(120.)).max_w(px(480.)).child(
+                div().flex_1().min_w(px(100.)).max_w(px(480.)).child(
                     Input::new(&self.editor_path_input)
                         .prefix(Icon::new(Lucide::File).small().text_color(muted))
                 )
@@ -5690,9 +6954,11 @@ impl AwanApp {
             );
         }
 
-        let actions = Toolbar::new("editor-actions").small().flex_shrink_0()
+        let actions = h_flex().gap_1().items_center().flex_wrap()
             .child(
                 Button::new("editor-search")
+                    .small()
+                    .ghost()
                     .icon(Lucide::Search)
                     .label(t.editor_search)
                     .tooltip(t.editor_search_tooltip)
@@ -5709,32 +6975,38 @@ impl AwanApp {
                     }))
             )
             .when(markdown, |toolbar| toolbar.child(
-                Button::new("editor-preview").icon(if preview { Lucide::Pencil } else { Lucide::Eye })
+                Button::new("editor-preview").small().ghost().icon(if preview { Lucide::Pencil } else { Lucide::Eye })
                     .label(if preview { t.editor_edit } else { t.editor_preview }).selected(preview)
                     .on_click(cx.listener(|this, _, _, cx| { this.editor_preview = !this.editor_preview; cx.notify(); })),
             ))
-            .child(Button::new("editor-copy").icon(Lucide::Copy).label(t.editor_copy)
+            .child(Button::new("editor-copy").small().ghost().icon(Lucide::Copy).label(t.editor_copy)
                 .on_click(cx.listener(|this, _, _, cx| {
                     let text = this.editor_text.read(cx).value().to_string();
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
                 })))
-            .child(Button::new("editor-save").primary().icon(Lucide::Save).label(t.editor_save).disabled(!can_save)
+            .child(Button::new("editor-save").small().primary().icon(Lucide::Save).label(t.editor_save).disabled(!can_save)
                 .on_click(cx.listener(|this, _, _, cx| this.save_draft(cx))));
 
-        // Unified responsive toolbar: 1 row when space permits; wraps to the next line when narrow.
-        let row = h_flex()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .flex_wrap()
-            .px_3()
-            .py_1p5()
-            .rounded(radius)
-            .border_1()
-            .border_color(border)
-            .child(left)
-            .child(actions);
+        let row: AnyElement = if narrow_editor {
+            surface_card(cx).gap_2().px_2p5().py_2().child(left).child(actions).into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .px_3()
+                .py_1p5()
+                .rounded(radius)
+                .border_1()
+                .border_color(border)
+                .bg(cx.theme().background)
+                .child(left)
+                .child(actions)
+                .into_any_element()
+        };
 
         let mut doc = v_flex().size_full().gap_2().child(row);
 
@@ -5777,6 +7049,13 @@ impl AwanApp {
                 .into_any_element()
         } else {
             div().flex_1().min_h_0().rounded(radius).border_1().border_color(border).overflow_hidden()
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let mods = event.keystroke.modifiers;
+                    if (mods.control || mods.platform) && !mods.alt && event.keystroke.key == "/" {
+                        this.toggle_editor_comment(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .child(
                     gpui_kit::component::input::Editor::new(&self.editor_text)
                         .font_family(cx.theme().mono_font_family.clone())
@@ -5786,6 +7065,30 @@ impl AwanApp {
         });
         let _ = window;
         doc.into_any_element()
+    }
+
+    fn toggle_editor_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor_path.is_empty() { return; }
+        let prefix = line_comment_prefix(&self.editor_path);
+        self.editor_text.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let range = state.selected_range();
+            let pos = state.cursor_position();
+            let (updated, new_line, new_char) = toggle_line_comments(
+                &text,
+                range,
+                pos.line as usize,
+                pos.character as usize,
+                prefix,
+            );
+            state.replace_all(updated, window, cx);
+            state.set_cursor_position(
+                gpui_kit::component::input::Position::new(new_line as u32, new_char as u32),
+                window,
+                cx,
+            );
+        });
+        cx.notify();
     }
 
     /// `Action::Server`/`Action::Firewall`/`Action::Power` run and report
@@ -5832,6 +7135,50 @@ impl AwanApp {
             t.confirm_update_ok,
             false,
             crate::packages::Maintenance::SystemUpdate,
+            window, cx,
+        );
+    }
+
+    fn confirm_os_upgrade(&mut self, release: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.active_host().cloned() else { return; };
+        let lang = self.lang;
+        self.confirm_maintenance(
+            i18n::tr_lang(lang, "Upgrade OS to New Release?", "Upgrade OS ke Rilis Baru?"),
+            match lang {
+                Language::English => format!(
+                    "Server {} ({}@{}:{}) will run an OS release upgrade to {} (do-release-upgrade). This takes a while and creating a backup beforehand is recommended.",
+                    host.name, host.user, host.address, host.port, release
+                ),
+                Language::Indonesian => format!(
+                    "Server {} ({}@{}:{}) akan menjalankan upgrade rilis OS ke {} (do-release-upgrade). Proses ini memakan waktu lama dan disarankan melakukan backup terlebih dahulu.",
+                    host.name, host.user, host.address, host.port, release
+                ),
+            },
+            i18n::tr_lang(lang, "Start OS Upgrade", "Mulai Upgrade OS"),
+            true,
+            crate::packages::Maintenance::OsUpgrade,
+            window, cx,
+        );
+    }
+
+    fn confirm_fix_packages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(host) = self.active_host().cloned() else { return; };
+        let lang = self.lang;
+        self.confirm_maintenance(
+            i18n::tr_lang(lang, "Fix System Packages?", "Perbaiki Paket Sistem?"),
+            match lang {
+                Language::English => format!(
+                    "Server {} ({}@{}:{}) will run dpkg --configure -a, apt-get -f install, and apt-get dist-upgrade non-interactively to repair broken packages.",
+                    host.name, host.user, host.address, host.port
+                ),
+                Language::Indonesian => format!(
+                    "Server {} ({}@{}:{}) akan menjalankan dpkg --configure -a, apt-get -f install, dan apt-get dist-upgrade secara non-interaktif untuk memperbaiki paket yang gagal dikonfigurasi.",
+                    host.name, host.user, host.address, host.port
+                ),
+            },
+            i18n::tr_lang(lang, "Run Repair", "Jalankan Perbaikan"),
+            false,
+            crate::packages::Maintenance::FixPackages,
             window, cx,
         );
     }
@@ -6033,10 +7380,14 @@ impl AwanApp {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         h_flex().id("terminal-footer-reopen").items_center().justify_between()
-            .px_3().py_1().border_t_1().border_color(border).bg(cx.theme().background).cursor_pointer()
+            .px_3p5().py_1p5().border_t_1().border_color(border).bg(cx.theme().background).cursor_pointer()
             .hover(|s| s.bg(cx.theme().sidebar_accent))
             .on_click(cx.listener(|this, _, _, cx| { this.terminal_footer_open = true; cx.notify(); }))
-            .child(div().text_xs().text_color(muted).child(t.terminal_footer_reopen))
+            .child(
+                h_flex().gap_2().items_center()
+                    .child(Icon::new(Lucide::SquareTerminal).xsmall().text_color(cx.theme().green))
+                    .child(div().text_xs().font_medium().text_color(muted).child(t.terminal_footer_reopen)),
+            )
             .child(div().text_color(muted).child(IconName::ChevronUp))
             .into_any_element()
     }
@@ -6044,6 +7395,12 @@ impl AwanApp {
 
 impl Render for AwanApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.viewport_width = f32::from(window.viewport_size().width);
+        let layout = self.layout();
+        if !layout.compact_sidebar && self.sidebar_drawer_open {
+            self.sidebar_drawer_open = false;
+        }
+
         if let Some(message) = self.host_store_message.take() { window.push_notification(message, cx); }
         if self.host_form_error.is_some() && self.page != Page::Hosts { /* shown via notification already */ }
         // The terminal's right-click menu labels follow the app language.
@@ -6053,61 +7410,163 @@ impl Render for AwanApp {
         }
 
         let trust_overlay = self.render_trust_prompt(cx);
-        let background = cx.theme().background;
-        let border = cx.theme().border;
+        let theme = cx.theme();
+        let is_dark = theme.mode.is_dark();
+        let background = theme.background;
+        let canvas_bg = if is_dark { theme.background } else { theme.muted.opacity(0.32) };
+        let border = theme.border;
         let page_title = self.page.title(self.lang);
         let page_subtitle = self.page.subtitle(self.lang);
-        let muted = cx.theme().muted_foreground;
+        let muted = theme.muted_foreground;
+        let accent = page_accent(self.page, cx);
 
-        let sidebar = self.render_sidebar(cx);
+        let show_docked_sidebar = !layout.compact_sidebar && !self.sidebar_collapsed;
+        let docked_sidebar = show_docked_sidebar.then(|| self.render_sidebar(false, layout.sidebar_px(), cx));
+
+        let menu_toggle = if layout.compact_sidebar {
+            Some(
+                Button::new("toolbar-menu-drawer").small().ghost().icon(Lucide::Menu)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_drawer_open = !this.sidebar_drawer_open;
+                        cx.notify();
+                    })),
+            )
+        } else if self.sidebar_collapsed {
+            Some(
+                Button::new("toolbar-sidebar-expand").small().ghost().icon(Lucide::PanelLeftOpen)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_collapsed = false;
+                        cx.notify();
+                    })),
+            )
+        } else {
+            None
+        };
+
+        let active_pill = layout.show_active_pill().then(|| {
+            self.active_host().map(|host| {
+                let online = self.terminal().connected;
+                let dot_color = if online { cx.theme().green } else { muted };
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .max_w(if layout.is_very_narrow() { px(130.) } else { px(280.) })
+                    .border_1()
+                    .border_color(if online { dot_color.opacity(0.35) } else { border })
+                    .bg(if online { dot_color.opacity(0.08) } else { cx.theme().secondary.opacity(0.5) })
+                    .child(div().size(px(7.)).rounded_full().bg(dot_color).flex_shrink_0())
+                    .child(div().text_xs().font_semibold().truncate().child(host.name.clone()))
+                    .when(!layout.hide_pill_ip(), |pill| {
+                        pill.child(div().text_xs().font_family("monospace").text_color(muted).truncate().child(host.address.clone()))
+                    })
+            })
+        }).flatten();
+
         let toolbar = h_flex()
-            .items_center().p_3()
-            .border_b_1().border_color(border)
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px(layout.page_pad())
+            .py_2p5()
+            .border_b_1()
+            .border_color(border)
+            .bg(linear_gradient(
+                90.,
+                linear_color_stop(accent.opacity(if is_dark { 0.08 } else { 0.05 }), 0.),
+                linear_color_stop(background, 1.0),
+            ))
             .child(
-                v_flex().gap_0()
-                    .child(div().font_bold().child(page_title))
-                    .child(div().text_xs().text_color(muted).child(page_subtitle)),
-            );
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2p5()
+                    .items_center()
+                    .children(menu_toggle)
+                    .child(icon_tile(page_icon(self.page), accent, if layout.is_very_narrow() { 30. } else { 36. }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0()
+                            .child(div().text_base().font_bold().truncate().child(page_title))
+                            .when(!layout.is_very_narrow(), |col| {
+                                col.child(div().text_xs().text_color(muted).truncate().child(page_subtitle))
+                            }),
+                    ),
+            )
+            .children(active_pill);
+
         let has_terminal = self.has_terminal_footer();
         let content = if has_terminal && self.terminal_footer_fullscreen {
-            // Fullscreen replaces the page body outright rather than giving
-            // the terminal a 100%-size split panel: a split still reserves
-            // a sliver for the other side and keeps its drag handle, neither
-            // of which belongs once the point is to see nothing else.
             self.render_terminal_panel(cx)
         } else if has_terminal && self.terminal_footer_open {
             let body = self.render_body(window, cx);
             let panel = self.render_terminal_panel(cx);
-            // Not `v_resizable`: its drag handle reserves a fixed ~9px padded
-            // band (not configurable) that read as a stray gap above the
-            // terminal's tab bar. The tab bar itself is the resize handle
-            // instead (see `render_terminal_tabs` / `terminal_drag_tracker`).
-            v_flex().size_full()
-                .child(div().flex_1().min_h_0().w_full().child(body))
+            v_flex().size_full().min_w_0()
+                .child(div().flex_1().min_h_0().min_w_0().w_full().child(body))
                 .child(div().h(self.terminal_footer_height).w_full().child(panel))
                 .into_any_element()
         } else if has_terminal {
             let body = self.render_body(window, cx);
             let reopen = self.render_terminal_reopen_strip(cx);
-            v_flex().size_full()
-                .child(div().flex_1().min_h_0().w_full().child(body))
+            v_flex().size_full().min_w_0()
+                .child(div().flex_1().min_h_0().min_w_0().w_full().child(body))
                 .child(reopen)
                 .into_any_element()
         } else {
             let body = self.render_body(window, cx);
-            div().size_full().child(body).into_any_element()
+            div().size_full().min_w_0().child(body).into_any_element()
         };
 
-        let main = v_flex().flex_1().min_w_0().size_full()
+        let main = v_flex().flex_1().min_w_0().size_full().bg(canvas_bg)
             .child(toolbar)
-            .child(div().flex_1().min_h_0().w_full().child(content));
-        let shell = h_flex().size_full().bg(background).child(sidebar).child(main);
+            .child(div().flex_1().min_h_0().min_w_0().w_full().child(content));
+        let shell = h_flex().size_full().min_w_0().bg(background).children(docked_sidebar).child(main);
         let drag_tracker = self.terminal_drag_tracker(cx);
+
+        let drawer_overlay = (layout.compact_sidebar && self.sidebar_drawer_open).then(|| {
+            let drawer_w = px((layout.viewport_w - 28.0).clamp(180.0, 272.0));
+            let drawer_sidebar = self.render_sidebar(true, drawer_w, cx);
+            h_flex()
+                .id("sidebar-drawer-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(gpui_kit::black().opacity(0.45))
+                .child(
+                    div()
+                        .id("sidebar-drawer-panel")
+                        .h_full()
+                        .bg(background)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(drawer_sidebar),
+                )
+                .child(
+                    div()
+                        .id("sidebar-drawer-dismiss")
+                        .flex_1()
+                        .h_full()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.sidebar_drawer_open = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        });
 
         div()
             .size_full()
             .relative()
+            .overflow_hidden()
             .child(shell)
+            .when_some(drawer_overlay, |this, drawer| this.child(drawer))
             .when_some(trust_overlay, |this, overlay| this.child(overlay))
             .children(drag_tracker)
     }
@@ -6222,26 +7681,138 @@ fn capacity(used: &str, total: &str, t: &'static i18n::Strings) -> String {
     }
 }
 
-fn labeled_row(label: &str, value: &str, muted: Hsla) -> impl IntoElement {
-    h_flex().gap_3()
-        .child(div().w(px(90.)).text_xs().text_color(muted).child(label.to_string()))
-        .child(div().text_sm().child(value.to_string()))
+/// Returns a distinct, harmonious accent color for each page so headers,
+/// sidebar highlights, and cards have a lively visual identity.
+fn page_accent(page: Page, cx: &App) -> Hsla {
+    let t = cx.theme();
+    match page {
+        Page::Summary => t.blue,
+        Page::Hosts => t.cyan,
+        Page::Terminal => t.green,
+        Page::Editor => t.yellow,
+        Page::Docker | Page::DbBrowser | Page::Stalwart => t.cyan,
+        Page::Firewall => t.red,
+        Page::Caddy => t.green,
+        Page::Tools => t.magenta,
+        Page::Settings | Page::About => t.primary,
+    }
+}
+
+/// Elevated card container with crisp border, soft surface contrast, and
+/// `overflow_hidden` so inner content can never bleed across neighboring cards.
+fn surface_card(cx: &App) -> Div {
+    let theme = cx.theme();
+    let is_dark = theme.mode.is_dark();
+    let bg = if is_dark {
+        theme.secondary.opacity(0.32)
+    } else {
+        theme.background
+    };
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(if is_dark { theme.border.opacity(0.85) } else { theme.border })
+        .bg(bg)
+        .overflow_hidden()
+        .shadow_xs()
+}
+
+/// Compact pill badge with an optional glowing indicator dot.
+fn status_pill(color: Hsla, text: impl Into<SharedString>, dot: bool) -> Div {
+    h_flex()
+        .gap_1p5()
+        .items_center()
+        .px_2p5()
+        .py_0p5()
+        .rounded_full()
+        .flex_shrink_0()
+        .border_1()
+        .border_color(color.opacity(0.32))
+        .bg(color.opacity(0.11))
+        .when(dot, |pill| pill.child(div().size(px(7.)).rounded_full().bg(color).flex_shrink_0()))
+        .child(div().text_xs().font_semibold().text_color(color).child(text.into()))
+}
+
+/// Uniform card header bar with an accent icon badge and title.
+fn card_section_header(icon: impl Into<Icon>, color: Hsla, title: impl Into<SharedString>, cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2p5()
+        .items_center()
+        .pb_2p5()
+        .border_b_1()
+        .border_color(cx.theme().border.opacity(0.65))
+        .child(icon_tile(icon, color, 28.))
+        .child(div().flex_1().min_w_0().text_sm().font_bold().truncate().child(title.into()))
+}
+
+fn labeled_row(label: &str, value: &str, muted: Hsla, stacked: bool, divider: Hsla) -> impl IntoElement {
+    let value_el = div().flex_1().min_w_0().text_sm().font_medium().overflow_hidden().child(value.to_string());
+    if stacked {
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_0p5()
+            .py_1p5()
+            .border_b_1()
+            .border_color(divider.opacity(0.45))
+            .child(div().text_xs().font_medium().text_color(muted).child(label.to_string()))
+            .child(value_el)
+            .into_any_element()
+    } else {
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .items_start()
+            .py_1()
+            .border_b_1()
+            .border_color(divider.opacity(0.38))
+            .child(div().w(px(104.)).flex_shrink_0().text_xs().font_medium().text_color(muted).child(label.to_string()))
+            .child(value_el)
+            .into_any_element()
+    }
 }
 
 /// A [`labeled_row`] whose values (IP addresses) each get a Copy button.
-fn copy_values_row(label: &str, values: Vec<String>, t: &'static i18n::Strings, muted: Hsla) -> impl IntoElement {
-    h_flex().gap_3().items_center()
-        .child(div().w(px(90.)).flex_shrink_0().text_xs().text_color(muted).child(label.to_string()))
-        .child(h_flex().gap_3().flex_wrap().items_center().children(values.into_iter().map(|value| {
-            let copied = value.clone();
-            h_flex().gap_1().items_center()
-                .child(div().text_sm().font_family("monospace").child(value.clone()))
-                .child(Button::new(SharedString::from(format!("copy-{value}"))).xsmall().ghost().icon(Lucide::Copy).tooltip(t.summary_copy)
-                    .on_click(move |_, window, cx| {
-                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copied.clone()));
-                        window.push_notification(t.summary_copied, cx);
-                    }))
-        })))
+fn copy_values_row(label: &str, values: Vec<String>, t: &'static i18n::Strings, muted: Hsla, stacked: bool, divider: Hsla) -> impl IntoElement {
+    let chips = h_flex().flex_1().min_w_0().gap_2().flex_wrap().items_center().children(values.into_iter().map(|value| {
+        let copied = value.clone();
+        h_flex().gap_1().items_center().max_w_full().min_w_0()
+            .child(div().text_sm().font_family("monospace").font_medium().truncate().child(value.clone()))
+            .child(Button::new(SharedString::from(format!("copy-{value}"))).xsmall().ghost().icon(Lucide::Copy).tooltip(t.summary_copy)
+                .on_click(move |_, window, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copied.clone()));
+                    window.push_notification(t.summary_copied, cx);
+                }))
+    }));
+    if stacked {
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_0p5()
+            .py_1p5()
+            .border_b_1()
+            .border_color(divider.opacity(0.45))
+            .child(div().text_xs().font_medium().text_color(muted).child(label.to_string()))
+            .child(chips)
+            .into_any_element()
+    } else {
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .items_center()
+            .py_1()
+            .border_b_1()
+            .border_color(divider.opacity(0.38))
+            .child(div().w(px(104.)).flex_shrink_0().text_xs().font_medium().text_color(muted).child(label.to_string()))
+            .child(chips)
+            .into_any_element()
+    }
 }
 
 /// A bordered, icon-led notice line so warnings/errors stand out from the
@@ -6249,16 +7820,28 @@ fn copy_values_row(label: &str, values: Vec<String>, t: &'static i18n::Strings, 
 fn notice_row(icon: impl Into<Icon>, color: Hsla, radius: Pixels, text: impl Into<SharedString>) -> impl IntoElement {
     // `min_w_0` lets the text shrink below its one-line width so it wraps
     // inside a narrow panel instead of running past the card's edge.
-    h_flex().w_full().items_start().gap_2().p_2().rounded(radius).bg(color.opacity(0.08))
-        .border_1().border_color(color.opacity(0.35))
-        .child(Icon::new(icon).small().text_color(color).flex_shrink_0())
+    h_flex().w_full().min_w_0().items_start().gap_2().p_2p5().rounded(radius).bg(color.opacity(0.09))
+        .border_1().border_color(color.opacity(0.32))
+        .child(Icon::new(icon).small().text_color(color).flex_shrink_0().mt(px(1.)))
         .child(div().flex_1().min_w_0().text_xs().text_color(color).child(text.into()))
 }
 
-/// An icon on a soft tinted square, for Settings/About rows and cards.
+/// An icon on a soft gradient tinted square with a crisp accent border.
 fn icon_tile(icon: impl Into<Icon>, color: Hsla, size: f32) -> Div {
-    div().size(px(size)).flex_none().rounded(px(size * 0.3)).bg(color.opacity(0.12))
-        .flex().items_center().justify_center()
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded(px(size * 0.3))
+        .bg(linear_gradient(
+            135.,
+            linear_color_stop(color.opacity(0.22), 0.),
+            linear_color_stop(color.opacity(0.08), 1.),
+        ))
+        .border_1()
+        .border_color(color.opacity(0.26))
+        .flex()
+        .items_center()
+        .justify_center()
         .child(Icon::new(icon).small().text_color(color))
 }
 
@@ -6898,6 +8481,23 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+fn page_icon(page: Page) -> Lucide {
+    match page {
+        Page::Summary => Lucide::Activity,
+        Page::Terminal => Lucide::SquareTerminal,
+        Page::Editor => Lucide::FileCode,
+        Page::Docker => Lucide::Container,
+        Page::Firewall => Lucide::Shield,
+        Page::Caddy => Lucide::Globe,
+        Page::Tools => Lucide::Package,
+        Page::Hosts => Lucide::Server,
+        Page::DbBrowser => Lucide::Database,
+        Page::Stalwart => Lucide::Mail,
+        Page::Settings => Lucide::Settings,
+        Page::About => Lucide::Info,
+    }
+}
+
 /// Validates a user-typed file/folder NAME (not a full path), for the New
 /// File/New Folder/Rename dialogs: non-empty, no path separator, no control
 /// characters, and not `.`/`..`.
@@ -6907,6 +8507,93 @@ fn validate_fs_name(name: &str) -> Result<String, ()> {
         return Err(());
     }
     Ok(name.to_string())
+}
+
+fn line_comment_prefix(path: &str) -> &'static str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    if lower == "dockerfile" || lower == "caddyfile" || lower == "makefile" || lower.starts_with(".env") {
+        return "#";
+    }
+    match lower.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("rs" | "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "go" | "c" | "h" | "cpp" | "hpp" | "cc" | "java" | "kt" | "swift" | "cs" | "php" | "jsonc" | "scss" | "less") => "//",
+        Some("sql" | "lua") => "--",
+        _ => "#",
+    }
+}
+
+fn toggle_line_comments(
+    text: &str,
+    range: std::ops::Range<usize>,
+    cursor_line: usize,
+    cursor_char: usize,
+    prefix: &str,
+) -> (String, usize, usize) {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    let byte_to_line = |offset: usize| -> usize {
+        let clamped = offset.min(text.len());
+        text.as_bytes()[..clamped].iter().filter(|&&b| b == b'\n').count()
+    };
+    let start_line = byte_to_line(range.start).min(lines.len() - 1);
+    let mut end_line = byte_to_line(range.end).min(lines.len() - 1);
+    if range.end > range.start && range.end <= text.len() && text.as_bytes().get(range.end - 1) == Some(&b'\n') && end_line > start_line {
+        end_line -= 1;
+    }
+
+    let non_empty: Vec<usize> = (start_line..=end_line)
+        .filter(|&i| !lines[i].trim().is_empty())
+        .collect();
+    let all_commented = !non_empty.is_empty()
+        && non_empty.iter().all(|&i| lines[i].trim_start().starts_with(prefix));
+
+    let prefix_space = format!("{prefix} ");
+    let mut new_char = cursor_char;
+
+    if all_commented {
+        for &i in &non_empty {
+            let indent = lines[i].len() - lines[i].trim_start().len();
+            let rest = &lines[i][indent..];
+            let remove_len = if rest.starts_with(&prefix_space) {
+                prefix_space.len()
+            } else {
+                prefix.len()
+            };
+            lines[i].replace_range(indent..indent + remove_len, "");
+            if i == cursor_line {
+                let indent_chars = lines[i][..indent].chars().count();
+                let removed_chars = if remove_len == prefix_space.len() { prefix_space.chars().count() } else { prefix.chars().count() };
+                if new_char > indent_chars {
+                    new_char = new_char.saturating_sub(removed_chars).max(indent_chars);
+                }
+            }
+        }
+    } else if non_empty.is_empty() {
+        lines[start_line].insert_str(0, &prefix_space);
+        if start_line == cursor_line {
+            new_char += prefix_space.chars().count();
+        }
+    } else {
+        let min_indent = non_empty
+            .iter()
+            .map(|&i| lines[i].len() - lines[i].trim_start().len())
+            .min()
+            .unwrap_or(0);
+        for &i in &non_empty {
+            lines[i].insert_str(min_indent, &prefix_space);
+            if i == cursor_line {
+                let indent_chars = lines[i][..min_indent].chars().count();
+                if new_char >= indent_chars {
+                    new_char += prefix_space.chars().count();
+                }
+            }
+        }
+    }
+
+    let final_line = cursor_line.min(lines.len() - 1);
+    (lines.join("\n"), final_line, new_char)
 }
 
 fn size_label(entry: &crate::remote_directory::Entry, t: &'static i18n::Strings) -> String {

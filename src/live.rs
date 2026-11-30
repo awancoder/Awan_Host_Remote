@@ -45,7 +45,8 @@ pub struct Report { pub rows: Vec<Vec<String>> }
 impl Report {
     pub fn value(&self, key: &str) -> &str {
         self.rows.iter().find(|row| row.first().is_some_and(|v| v == key))
-            .and_then(|row| row.get(1)).map(String::as_str).unwrap_or("Tidak tersedia")
+            .and_then(|row| row.get(1)).map(String::as_str)
+            .unwrap_or_else(|| crate::i18n::tr("Not available", "Tidak tersedia"))
     }
 }
 
@@ -137,19 +138,21 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
     run_script(channel, python_command(include_str!("live_remote.py")), request.kind.name(), &request.fields).await
 }
 
-/// `python3 -c '<script>'`, quoted for a POSIX shell.
+/// `AWAN_LANG=<code> python3 -c '<script>'`, quoted for a POSIX shell.
 pub fn python_command(script: &str) -> String {
-    format!("python3 -c '{}'", script.replace('\'', "'\"'\"'"))
+    let lang = crate::i18n::current().code();
+    format!("AWAN_LANG={lang} python3 -c '{}'", script.replace('\'', "'\"'\"'"))
 }
 
 /// Runs `command` (a script speaking the `AWAN_LIVE_V1` protocol) with
 /// `kind` and hex-encoded `fields` on stdin, and parses its rows.
 pub async fn run_script(channel: &mut Channel<client::Msg>, command: String, kind: &str, fields: &[String]) -> Result<Report> {
+    use crate::i18n::tr;
     channel.exec(true, command).await?;
     let mut payload = Zeroizing::new(kind.as_bytes().to_vec());
     payload.push(b'\n');
     for field in fields.iter() {
-        if field.len() > 4096 || field.contains('\0') { bail!("Kolom permintaan terlalu panjang atau berisi NUL."); }
+        if field.len() > 4096 || field.contains('\0') { bail!("{}", tr("Request field is too long or contains NUL.", "Kolom permintaan terlalu panjang atau berisi NUL.")); }
         for byte in field.bytes() { payload.extend_from_slice(format!("{byte:02x}").as_bytes()); }
         payload.push(b'\n');
     }
@@ -161,7 +164,7 @@ pub async fn run_script(channel: &mut Channel<client::Msg>, command: String, kin
     while let Some(message) = channel.wait().await {
         match message {
             ChannelMsg::Data { data } => {
-                if output.len() + data.len() > 2 * 1024 * 1024 { bail!("Hasil melebihi 2 MiB; persempit pilihan data."); }
+                if output.len() + data.len() > 2 * 1024 * 1024 { bail!("{}", tr("Result exceeds 2 MiB; narrow down the query.", "Hasil melebihi 2 MiB; persempit pilihan data.")); }
                 output.extend_from_slice(&data);
             }
             ChannelMsg::ExtendedData { data, .. } => {
@@ -169,29 +172,29 @@ pub async fn run_script(channel: &mut Channel<client::Msg>, command: String, kin
                 errors.extend_from_slice(&data[..count]);
             }
             ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-            ChannelMsg::Failure | ChannelMsg::ExitSignal { .. } => bail!("Pembacaan server ditolak atau dihentikan."),
+            ChannelMsg::Failure | ChannelMsg::ExitSignal { .. } => bail!("{}", tr("Server read was rejected or terminated.", "Pembacaan server ditolak atau dihentikan.")),
             ChannelMsg::Close => break,
             _ => {},
         }
     }
-    if status != Some(0) { bail!("Pembacaan gagal ({status:?}): {}", String::from_utf8_lossy(&errors)); }
+    if status != Some(0) { bail!("{} ({status:?}): {}", tr("Server read failed", "Pembacaan gagal"), String::from_utf8_lossy(&errors)); }
     let output = std::str::from_utf8(&output)?;
     let mut lines = output.lines();
-    if lines.next() != Some("AWAN_LIVE_V1") { bail!("Respons server tidak dikenali."); }
+    if lines.next() != Some("AWAN_LIVE_V1") { bail!("{}", tr("Unrecognized server response.", "Respons server tidak dikenali.")); }
     let mut rows = Vec::new();
     let mut finished = false;
     for line in lines {
         if line == "END" { finished = true; break; }
-        if rows.len() >= 5000 { bail!("Hasil melebihi 5.000 baris."); }
+        if rows.len() >= 5000 { bail!("{}", tr("Result exceeds 5,000 rows.", "Hasil melebihi 5.000 baris.")); }
         let mut row = Vec::new();
         for cell in line.split('\t') {
-            if row.len() >= 256 || cell.len() % 2 != 0 || !cell.bytes().all(|b| b.is_ascii_hexdigit()) { bail!("Format respons tidak valid."); }
+            if row.len() >= 256 || cell.len() % 2 != 0 || !cell.bytes().all(|b| b.is_ascii_hexdigit()) { bail!("{}", tr("Invalid response format.", "Format respons tidak valid.")); }
             let bytes = (0..cell.len()).step_by(2).map(|index| u8::from_str_radix(&cell[index..index+2], 16)).collect::<std::result::Result<Vec<_>, _>>()?;
-            row.push(String::from_utf8(bytes).context("Hasil bukan UTF-8")?);
+            row.push(String::from_utf8(bytes).context(tr("Result is not valid UTF-8", "Hasil bukan UTF-8"))?);
         }
         rows.push(row);
     }
-    if !finished { bail!("Hasil server tidak lengkap."); }
+    if !finished { bail!("{}", tr("Incomplete server response.", "Hasil server tidak lengkap.")); }
     Ok(Report { rows })
 }
 
@@ -205,51 +208,48 @@ pub enum Action {
 }
 impl Action {
     pub fn title(&self) -> String {
+        use crate::i18n::tr;
         match self {
-            Self::Firewall { engine, port, protocol, open } => format!("{} {port}/{protocol} · {engine}", if *open { "Tambah izin port" } else if engine == "ufw" { "Tambah deny" } else { "Hapus izin port" }),
-            Self::FirewallToggle { engine, enable } => format!("{} {engine}", if *enable { "Aktifkan" } else { "Nonaktifkan" }),
-            Self::FirewallDeleteRule { number } => format!("Hapus aturan UFW #{number}"),
+            Self::Firewall { engine, port, protocol, open } => format!(
+                "{} {port}/{protocol} · {engine}",
+                if *open { tr("Allow port", "Tambah izin port") } else if engine == "ufw" { tr("Deny port", "Tambah deny") } else { tr("Remove port rule", "Hapus izin port") }
+            ),
+            Self::FirewallToggle { engine, enable } => format!("{} {engine}", if *enable { tr("Enable", "Aktifkan") } else { tr("Disable", "Nonaktifkan") }),
+            Self::FirewallDeleteRule { number } => format!("{} #{number}", tr("Delete UFW rule", "Hapus aturan UFW")),
             Self::FirewallReload { engine } => format!("Reload {engine}"),
             Self::Power { reboot } => if *reboot { "Reboot server" } else { "Shutdown server" }.into(),
         }
     }
     pub fn command(&self) -> Result<String> {
+        use crate::i18n::tr;
         let command = match self {
             Self::Firewall { engine, port, protocol, open } => {
-                if *port == 0 || !["tcp", "udp"].contains(&protocol.as_str()) { bail!("Port atau protokol tidak valid."); }
+                if *port == 0 || !["tcp", "udp"].contains(&protocol.as_str()) { bail!("{}", tr("Invalid port or protocol.", "Port atau protokol tidak valid.")); }
+                let m_inactive = tr("UFW is inactive; not enabling automatically.", "UFW tidak aktif; tidak diaktifkan otomatis.");
                 match engine.as_str() {
-                    "ufw" => format!("status=$(as_root ufw status)\nprintf '%s\\n' \"$status\"\nprintf '%s\\n' \"$status\" | grep -q '^Status: active' || {{ echo 'UFW tidak aktif; tidak diaktifkan otomatis.' >&2; exit 2; }}\nas_root ufw {} {port}/{protocol}\nas_root ufw status verbose", if *open { "allow" } else { "deny" }),
+                    "ufw" => format!("status=$(as_root ufw status)\nprintf '%s\\n' \"$status\"\nprintf '%s\\n' \"$status\" | grep -q '^Status: active' || {{ echo '{m_inactive}' >&2; exit 2; }}\nas_root ufw {} {port}/{protocol}\nas_root ufw status verbose", if *open { "allow" } else { "deny" }),
                     "firewalld" => format!("as_root firewall-cmd --state\nas_root firewall-cmd --{}-port={port}/{protocol}\nas_root firewall-cmd --list-all", if *open { "add" } else { "remove" }),
-                    _ => bail!("Pengelolaan firewall mendukung UFW atau firewalld."),
+                    _ => bail!("{}", tr("Firewall management supports UFW or firewalld.", "Pengelolaan firewall mendukung UFW atau firewalld.")),
                 }
             }
             Self::FirewallToggle { engine, enable } => {
                 match (engine.as_str(), enable) {
-                    // `--force` skips the interactive "may disrupt existing
-                    // ssh connections" prompt, which this exec channel could
-                    // never answer anyway (it's separate from the shell PTY).
-                    // `ufw disable` never prompts, so no `--force` needed there.
                     ("ufw", true) => "as_root ufw --force enable\nas_root ufw status verbose".to_string(),
                     ("ufw", false) => "as_root ufw disable\nas_root ufw status verbose".to_string(),
-                    // Stopping firewalld means a follow-up `firewall-cmd
-                    // --list-all` would just fail, so skip it on disable.
                     ("firewalld", true) => "as_root systemctl enable --now firewalld\nas_root firewall-cmd --state\nas_root firewall-cmd --list-all".to_string(),
                     ("firewalld", false) => "as_root systemctl disable --now firewalld".to_string(),
-                    _ => bail!("Pengelolaan firewall mendukung UFW atau firewalld."),
+                    _ => bail!("{}", tr("Firewall management supports UFW or firewalld.", "Pengelolaan firewall mendukung UFW atau firewalld.")),
                 }
             }
             Self::FirewallDeleteRule { number } => {
-                if *number == 0 || *number > 9999 { bail!("Nomor aturan UFW tidak valid."); }
-                // `--force` skips ufw's interactive "proceed with operation
-                // (y|n)?" confirmation, which this exec channel could never
-                // answer (same reasoning as the enable/disable commands above).
+                if *number == 0 || *number > 9999 { bail!("{}", tr("Invalid UFW rule number.", "Nomor aturan UFW tidak valid.")); }
                 format!("as_root ufw --force delete {number}\nas_root ufw status numbered")
             }
             Self::FirewallReload { engine } => {
                 match engine.as_str() {
                     "ufw" => "as_root ufw reload\nas_root ufw status numbered".to_string(),
                     "firewalld" => "as_root firewall-cmd --reload\nas_root firewall-cmd --list-all".to_string(),
-                    _ => bail!("Pengelolaan firewall mendukung UFW atau firewalld."),
+                    _ => bail!("{}", tr("Firewall management supports UFW or firewalld.", "Pengelolaan firewall mendukung UFW atau firewalld.")),
                 }
             }
             Self::Power { reboot } => format!("as_root systemctl {}", if *reboot { "reboot" } else { "poweroff" }),

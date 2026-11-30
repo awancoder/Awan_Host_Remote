@@ -91,38 +91,38 @@ fn parse_auth(provider: Provider, text: &str) -> Auth {
 }
 
 pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Result<Reply> {
+    use crate::i18n::tr;
     let (action, provider, fingerprint) = match &request {
         Request::Status(provider) => ("status", *provider, String::new()),
         Request::Scan(provider) => ("scan", *provider, String::new()),
         Request::Keygen(provider) => ("keygen", *provider, String::new()),
         Request::Trust(provider, fingerprint) => {
-            if !valid_fingerprint(fingerprint) { bail!("Fingerprint tidak valid; ambil ulang fingerprint."); }
+            if !valid_fingerprint(fingerprint) { bail!("{}", tr("Invalid fingerprint; fetch the fingerprint again.", "Fingerprint tidak valid; ambil ulang fingerprint.")); }
             ("trust", *provider, fingerprint.clone())
         }
     };
-    // `sh -c SCRIPT $0 $1 $2 $3`: arguments are passed positionally, never
-    // spliced into the script text.
-    let command = format!("/bin/sh -c {} awan {} {} {}", quote(SCRIPT), quote(action), quote(provider.host()), quote(&fingerprint));
+    let lang = crate::i18n::current().code();
+    let command = format!("AWAN_LANG={lang} /bin/sh -c {} awan {} {} {}", quote(SCRIPT), quote(action), quote(provider.host()), quote(&fingerprint));
     channel.exec(true, command).await?;
     channel.eof().await?;
     let output = crate::remote_file::receive(channel).await?;
-    let output = String::from_utf8(output).context("Respons login Git tidak valid")?;
+    let output = String::from_utf8(output).context(tr("Invalid Git login response", "Respons login Git tidak valid"))?;
     let mut lines = output.lines();
-    if lines.next() != Some("AWAN_GIT_V1") { bail!("Respons login Git tidak dikenali"); }
+    if lines.next() != Some("AWAN_GIT_V1") { bail!("{}", tr("Unrecognized Git login response", "Respons login Git tidak dikenali")); }
 
     let mut status = Status { provider, key: None, known_host: false, auth: None };
     for line in lines {
         let fields: Vec<&str> = line.splitn(3, '\t').collect();
         match fields.as_slice() {
             ["FP", fp] => {
-                if !valid_fingerprint(fp) { bail!("Fingerprint dari server tidak valid"); }
+                if !valid_fingerprint(fp) { bail!("{}", tr("Invalid fingerprint from server", "Fingerprint dari server tidak valid")); }
                 return Ok(Reply::Fingerprint(provider, (*fp).to_owned()));
             }
             ["KEY", path, public] => {
                 let public = public.trim();
                 let looks_like_key = public.starts_with("ssh-") || public.starts_with("ecdsa-");
                 if !looks_like_key || public.len() > 4096 || public.chars().any(char::is_control) || path.chars().any(char::is_control) {
-                    bail!("Public key di server tidak valid");
+                    bail!("{}", tr("Invalid public key on server", "Public key di server tidak valid"));
                 }
                 status.key = Some(Key { path: (*path).to_owned(), public: public.to_owned() });
             }
@@ -135,18 +135,16 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
     Ok(Reply::Status(status))
 }
 
-// POSIX sh + OpenSSH client tools (ssh, ssh-keygen, ssh-keyscan), which any
-// server reached over SSH normally has. The private key never leaves the
-// server; only the public key and the provider's greeting are read back.
 const SCRIPT: &str = r#"set -u
 action="$1"
 host="$2"
 expected="${3:-}"
 umask 077
+msg() { if [ "${AWAN_LANG:-en}" = "id" ]; then printf '%s\n' "$2" >&2; else printf '%s\n' "$1" >&2; fi; }
 for tool in ssh ssh-keygen ssh-keyscan; do
-    command -v "$tool" >/dev/null 2>&1 || { printf '[Awan] %s tidak tersedia di server (paket openssh-client).\n' "$tool" >&2; exit 2; }
+    command -v "$tool" >/dev/null 2>&1 || { msg "[Awan] $tool is not available on the server (openssh-client package)." "[Awan] $tool tidak tersedia di server (paket openssh-client)."; exit 2; }
 done
-mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" || { printf '[Awan] Tidak dapat menyiapkan folder ~/.ssh.\n' >&2; exit 2; }
+mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" || { msg "[Awan] Unable to prepare ~/.ssh directory." "[Awan] Tidak dapat menyiapkan folder ~/.ssh."; exit 2; }
 scan() {
     ssh-keyscan -T 10 -t ed25519 "$host" 2>/dev/null
 }
@@ -161,7 +159,7 @@ case "$action" in
     scan)
         lines=$(scan)
         fp=$(fingerprint "$lines")
-        [ -n "$fp" ] || { printf '[Awan] Tidak dapat mengambil host key %s dari server ini.\n' "$host" >&2; exit 3; }
+        [ -n "$fp" ] || { msg "[Awan] Unable to fetch host key for $host from this server." "[Awan] Tidak dapat mengambil host key $host dari server ini."; exit 3; }
         printf 'AWAN_GIT_V1\nFP\t%s\n' "$fp"
         exit 0
         ;;
@@ -169,7 +167,7 @@ case "$action" in
         lines=$(scan)
         fp=$(fingerprint "$lines")
         if [ -z "$fp" ] || [ "$fp" != "$expected" ]; then
-            printf '[Awan] Host key %s berubah atau tidak dapat dibaca; ulangi verifikasi.\n' "$host" >&2
+            msg "[Awan] Host key for $host changed or could not be read; retry verification." "[Awan] Host key $host berubah atau tidak dapat dibaca; ulangi verifikasi."
             exit 4
         fi
         printf '%s\n' "$lines" >> "$HOME/.ssh/known_hosts" && chmod 600 "$HOME/.ssh/known_hosts"
@@ -177,12 +175,12 @@ case "$action" in
     keygen)
         if [ -z "$key" ]; then
             ssh-keygen -q -t ed25519 -N '' -C "awan-host-manager@$(uname -n)" -f "$HOME/.ssh/id_ed25519" </dev/null \
-                || { printf '[Awan] Gagal membuat SSH key.\n' >&2; exit 5; }
+                || { msg "[Awan] Failed to generate SSH key." "[Awan] Gagal membuat SSH key."; exit 5; }
             key="$HOME/.ssh/id_ed25519"
         fi
         ;;
     status) ;;
-    *) printf '[Awan] Perintah tidak dikenali.\n' >&2; exit 1 ;;
+    *) msg "[Awan] Unrecognized command." "[Awan] Perintah tidak dikenali."; exit 1 ;;
 esac
 printf 'AWAN_GIT_V1\n'
 if [ -n "$key" ]; then

@@ -2,6 +2,7 @@
 pub enum Page {
     Summary,
     Firewall,
+    Caddy,
     Terminal,
     Editor,
     Docker,
@@ -25,9 +26,9 @@ impl Page {
     /// Sidebar order under a connected host: Summary, Terminal, File Editor,
     /// Docker, Firewall, Applications. Databases are browsed from the Docker
     /// page (Database Browser).
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Summary, Self::Terminal, Self::Editor, Self::Docker, Self::Firewall,
-        Self::Tools, Self::Hosts,
+        Self::Caddy, Self::Tools, Self::Hosts,
     ];
 
     /// Page names are short, mostly-technical labels (Summary, Firewall,
@@ -38,6 +39,7 @@ impl Page {
         match self {
             Self::Summary => "Summary",
             Self::Firewall => "Firewall",
+            Self::Caddy => "Caddy",
             Self::Terminal => "Terminal",
             Self::Editor => "File Editor",
             Self::Docker => "Docker",
@@ -54,6 +56,7 @@ impl Page {
         match self {
             Self::Summary => if lang == crate::i18n::Language::English { "Every piece of server information in one place." } else { "Semua informasi server dalam satu tempat." },
             Self::Firewall => if lang == crate::i18n::Language::English { "Check UFW/firewalld status and manage access rules." } else { "Periksa status UFW/firewalld dan kelola aturan akses." },
+            Self::Caddy => if lang == crate::i18n::Language::English { "Manage /etc/caddy/sites/*.caddy with Form & Raw Editor, caddy validate, auto-rollback, and graceful reload." } else { "Kelola /etc/caddy/sites/*.caddy dengan Form & Raw Editor, caddy validate, auto-rollback, dan reload graceful." },
             Self::Terminal => if lang == crate::i18n::Language::English { "Command-line workspace for the active host." } else { "Ruang kerja command line untuk host aktif." },
             Self::Editor => if lang == crate::i18n::Language::English { "Browse folders, open files, and edit text on the SSH server." } else { "Jelajahi folder, buka file, dan edit teks pada server SSH." },
             Self::Docker => if lang == crate::i18n::Language::English { "Containers and Compose projects on the server: logs, restart, rebuild, exec, and backups." } else { "Container dan project Compose di server: log, restart, rebuild, exec, dan backup." },
@@ -96,18 +99,31 @@ impl Default for HostForm {
 
 impl HostForm {
     pub fn host(&self) -> Result<Host, String> {
+        use crate::i18n::tr;
         if self.name.trim().is_empty() || self.address.trim().is_empty() || self.user.trim().is_empty() {
-            return Err("Nama, alamat server, dan username wajib diisi.".into());
+            return Err(tr(
+                "Name, server address, and username are required.",
+                "Nama, alamat server, dan username wajib diisi.",
+            ).into());
         }
         if self.address.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, ',' | '|' | '/' | '\\')) {
-            return Err("Alamat server harus berupa IP atau hostname tanpa spasi dan karakter pemisah.".into());
+            return Err(tr(
+                "Server address must be an IP or hostname without spaces or separator characters.",
+                "Alamat server harus berupa IP atau hostname tanpa spasi dan karakter pemisah.",
+            ).into());
         }
         let port = self.port.trim().parse::<u16>()
             .ok().filter(|port| *port > 0)
-            .ok_or_else(|| "Port harus berupa angka 1 sampai 65535.".to_owned())?;
+            .ok_or_else(|| tr(
+                "Port must be a number between 1 and 65535.",
+                "Port harus berupa angka 1 sampai 65535.",
+            ).to_owned())?;
         let address = crate::host_store::address_key(&self.address);
         if address.is_empty() || address.len() > 253 {
-            return Err("Alamat IP atau hostname tidak valid / terlalu panjang.".into());
+            return Err(tr(
+                "IP address or hostname is invalid or too long.",
+                "Alamat IP atau hostname tidak valid / terlalu panjang.",
+            ).into());
         }
         Ok(Host {
             name: self.name.trim().to_owned(), address,

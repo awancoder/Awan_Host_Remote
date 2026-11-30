@@ -135,8 +135,9 @@ Sediakan katalog instalasi mudah untuk Nginx, Docker, Git, dan alat server lainn
 - Baca hanya kode dan instruksi yang relevan dengan permintaan.
 - Analisis bagian yang perlu diubah, jelaskan rencana secara singkat, lalu selesaikan perubahan yang diminta.
 - Jangan memperluas cakupan ke refactor atau fitur lain yang tidak diminta. Arahan produk dalam file ini bukan perintah untuk mengimplementasikan seluruh fitur sekaligus.
-- Pengguna menangani pengujian sendiri, kecuali secara eksplisit meminta bantuan pengujian.
-- Jangan menjalankan tes, lint, analyzer, emulator, aplikasi, server pengembangan, atau build/APK kecuali diminta secara eksplisit.
+- Pengguna menangani pengujian runtime sendiri, kecuali secara eksplisit meminta bantuan pengujian.
+- Setiap kali selesai mengubah kode, **wajib jalankan `cargo check`** untuk memastikan tidak ada error maupun compiler warning (`unused_imports`, `unused_variables`, `dead_code`, dll.). Perbaiki semua warning sebelum melaporkan pekerjaan selesai.
+- Jangan menjalankan aplikasi (`cargo run`), emulator, server pengembangan, atau release build/APK kecuali diminta secara eksplisit.
 - Jangan menginstal atau memperbarui dependency maupun alat tanpa diminta. Jika diperlukan, jelaskan dependency dan perintah yang dapat dijalankan pengguna.
 - Jangan menjalankan subagent atau pekerjaan paralel antaragen kecuali pengguna meminta.
 - Jika pengguna hanya bertanya atau meminta penjelasan, jawab tanpa mengubah kode.

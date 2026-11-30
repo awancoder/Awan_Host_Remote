@@ -378,7 +378,7 @@ try:
     lines = raw.decode('ascii').splitlines()
     fields = [bytes.fromhex(line).decode('utf-8') for line in lines[1:]]
     if lines[0] != 'check' or len(fields) != 4:
-        raise ValueError('Permintaan pemeriksaan tidak dikenal.')
+        raise ValueError('Unknown check request.')
     main(*fields)
     output = 'AWAN_LIVE_V1\n' + ''.join('\t'.join(str(cell).encode().hex() for cell in row) + '\n' for row in rows) + 'END\n'
     sys.stdout.write(output)

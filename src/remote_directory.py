@@ -26,7 +26,7 @@ try:
             if len(records) >= 2000:
                 truncated = True
                 break
-            kind, size, modified, permissions, target = 'unknown', '-', 'Tidak tersedia', '?', ''
+            kind, size, modified, permissions, target = 'unknown', '-', ('Tidak tersedia' if os.environ.get('AWAN_LANG') == 'id' else 'Not available'), '?', ''
             try:
                 info = entry.stat(follow_symlinks=False)
                 size = str(info.st_size)

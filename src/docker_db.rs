@@ -106,13 +106,13 @@ pub fn template(kind: DbKind, which: &str, table: Option<(&Table, &[String])>) -
         (DbKind::Postgres, Some(schema)) if schema != "public" => format!("{}.{}", ident(kind, schema), ident(kind, &table.name)),
         _ => ident(kind, &table.name),
     };
-    let target = table.map(|(table, _)| name(table)).unwrap_or_else(|| ident(kind, "nama_tabel"));
+    let target = table.map(|(table, _)| name(table)).unwrap_or_else(|| ident(kind, "table_name"));
     let columns: Vec<String> = table.map(|(_, columns)| columns.iter().map(|c| ident(kind, c)).collect()).unwrap_or_default();
     let first = columns.first().cloned().unwrap_or_else(|| ident(kind, "id"));
     match which {
         "create" => match kind {
-            DbKind::MySql => "CREATE TABLE `nama_tabel` (\n  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,\n  `name` VARCHAR(255) NOT NULL,\n  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n".into(),
-            DbKind::Postgres => "CREATE TABLE nama_tabel (\n  id BIGSERIAL PRIMARY KEY,\n  name VARCHAR(255) NOT NULL,\n  created_at TIMESTAMPTZ NOT NULL DEFAULT now()\n);\n".into(),
+            DbKind::MySql => "CREATE TABLE `table_name` (\n  `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,\n  `name` VARCHAR(255) NOT NULL,\n  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP\n);\n".into(),
+            DbKind::Postgres => "CREATE TABLE table_name (\n  id BIGSERIAL PRIMARY KEY,\n  name VARCHAR(255) NOT NULL,\n  created_at TIMESTAMPTZ NOT NULL DEFAULT now()\n);\n".into(),
         },
         "insert" if !columns.is_empty() => format!(
             "INSERT INTO {target} ({})\nVALUES ({});\n",
@@ -190,7 +190,7 @@ impl Request {
     fn command(&self) -> Result<String> {
         let container = &self.target.container;
         if container.is_empty() || !container.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)) {
-            bail!("Nama container tidak valid");
+            bail!("{}", crate::i18n::tr("Invalid container name", "Nama container tidak valid"));
         }
         let (client, db) = match (self.target.kind, &self.query) {
             // SQL tab queries run with the chosen database as the default.
@@ -215,11 +215,11 @@ impl Request {
             (Query::Databases, DbKind::MySql) => "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME;".to_owned(),
             (Query::Databases, DbKind::Postgres) => "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1;".to_owned(),
             (Query::Tables(db), DbKind::MySql) => {
-                if !valid_name(db) { bail!("Nama database tidak valid"); }
+                if !valid_name(db) { bail!("{}", crate::i18n::tr("Invalid database name", "Nama database tidak valid")); }
                 format!("SELECT TABLE_NAME, TABLE_TYPE, TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = {} ORDER BY TABLE_NAME;", literal(kind, db))
             }
             (Query::Tables(db), DbKind::Postgres) => {
-                if !valid_name(db) { bail!("Nama database tidak valid"); }
+                if !valid_name(db) { bail!("{}", crate::i18n::tr("Invalid database name", "Nama database tidak valid")); }
                 "SELECT n.nspname, c.relname, CASE WHEN c.relkind IN ('v','m') THEN 'VIEW' ELSE 'BASE TABLE' END, \
                  CASE WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples::bigint END \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -227,7 +227,7 @@ impl Request {
                  ORDER BY 1, 2;".to_owned()
             }
             (Query::Rows { db, table, offset, sort }, _) => {
-                if !valid_name(db) || !valid_name(&table.name) || table.schema.as_deref().is_some_and(|s| !valid_name(s)) { bail!("Nama tabel tidak valid"); }
+                if !valid_name(db) || !valid_name(&table.name) || table.schema.as_deref().is_some_and(|s| !valid_name(s)) { bail!("{}", crate::i18n::tr("Invalid table name", "Nama tabel tidak valid")); }
                 let from = match (kind, &table.schema) {
                     (DbKind::MySql, _) => format!("{}.{}", ident(kind, db), ident(kind, &table.name)),
                     (DbKind::Postgres, Some(schema)) => format!("{}.{}", ident(kind, schema), ident(kind, &table.name)),
@@ -242,7 +242,7 @@ impl Request {
                 format!("SELECT * FROM {from}{order} LIMIT {} OFFSET {offset};", PAGE + 1)
             }
             (Query::LastPage { db, table, .. }, _) => {
-                if !valid_name(db) || !valid_name(&table.name) || table.schema.as_deref().is_some_and(|s| !valid_name(s)) { bail!("Nama tabel tidak valid"); }
+                if !valid_name(db) || !valid_name(&table.name) || table.schema.as_deref().is_some_and(|s| !valid_name(s)) { bail!("{}", crate::i18n::tr("Invalid table name", "Nama tabel tidak valid")); }
                 let from = match (kind, &table.schema) {
                     (DbKind::MySql, _) => format!("{}.{}", ident(kind, db), ident(kind, &table.name)),
                     (DbKind::Postgres, Some(schema)) => format!("{}.{}", ident(kind, schema), ident(kind, &table.name)),
@@ -251,9 +251,10 @@ impl Request {
                 format!("SELECT COUNT(*) FROM {from};")
             }
             (Query::Sql { sql, write, .. }, _) => {
-                if sql.trim().is_empty() { bail!("Query kosong."); }
-                if sql.len() > SQL_MAX_BYTES { bail!("Query melebihi {} KiB.", SQL_MAX_BYTES / 1024); }
-                if sql.contains('\0') { bail!("Query berisi karakter tidak valid."); }
+                use crate::i18n::tr;
+                if sql.trim().is_empty() { bail!("{}", tr("Query is empty.", "Query kosong.")); }
+                if sql.len() > SQL_MAX_BYTES { bail!("{} {} KiB.", tr("Query exceeds", "Query melebihi"), SQL_MAX_BYTES / 1024); }
+                if sql.contains('\0') { bail!("{}", tr("Query contains invalid characters.", "Query berisi karakter tidak valid.")); }
                 let mut script = sql.trim_end().to_owned();
                 // The guard shares the first line so error line numbers
                 // still match what the user typed.
@@ -285,7 +286,7 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
     while let Some(message) = channel.wait().await {
         match message {
             ChannelMsg::Data { data } => {
-                if output.len() + data.len() > OUTPUT_MAX { bail!("Hasil melebihi batas 16 MiB."); }
+                if output.len() + data.len() > OUTPUT_MAX { bail!("{}", crate::i18n::tr("Result exceeds the 16 MiB limit.", "Hasil melebihi batas 16 MiB.")); }
                 output.extend_from_slice(&data);
             }
             ChannelMsg::ExtendedData { data, .. } => {
@@ -299,7 +300,7 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
     }
     if status != Some(0) {
         let message = String::from_utf8_lossy(&errors).trim().to_string();
-        bail!("{}", if message.is_empty() { "Query gagal dijalankan di container.".to_owned() } else { friendly_error(&message) });
+        bail!("{}", if message.is_empty() { crate::i18n::tr("Query failed to run in the container.", "Query gagal dijalankan di container.").to_owned() } else { friendly_error(&message) });
     }
     let text = String::from_utf8_lossy(&output);
     if let Query::Sql { db, write, .. } = &request.query {
@@ -307,7 +308,7 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
             (true, DbKind::MySql) => {
                 let affected = text.lines().rev().find(|line| !line.trim().is_empty()).and_then(|line| line.trim().parse::<i64>().ok());
                 SqlResult::Message(match affected {
-                    Some(count) if count > 0 => format!("OK · {count} baris terpengaruh (statement terakhir)"),
+                    Some(count) if count > 0 => format!("OK · {count} {}", crate::i18n::tr("row(s) affected (last statement)", "baris terpengaruh (statement terakhir)")),
                     _ => "OK".into(),
                 })
             }
@@ -360,12 +361,13 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
 
 /// Turns common client errors into a hint the user can act on.
 fn friendly_error(message: &str) -> String {
+    use crate::i18n::tr;
     let lower = message.to_ascii_lowercase();
     if lower.contains("permission denied") && lower.contains("docker") {
-        return format!("{message}\n\nAkun SSH belum punya akses Docker; atur dari halaman Docker.");
+        return format!("{message}\n\n{}", tr("The SSH account does not have Docker access yet; configure it from the Docker page.", "Akun SSH belum punya akses Docker; atur dari halaman Docker."));
     }
     if lower.contains("access denied") || lower.contains("password authentication failed") {
-        return format!("{message}\n\nPassword root/user tidak tersedia di variabel environment container, atau sudah diganti setelah container dibuat.");
+        return format!("{message}\n\n{}", tr("The root/user password is missing from the container's environment variables or was changed after container creation.", "Password root/user tidak tersedia di variabel environment container, atau sudah diganti setelah container dibuat."));
     }
     message.to_owned()
 }

@@ -61,24 +61,25 @@ fn quote(value: &str) -> String { format!("'{}'", value.replace('\'', "'\"'\"'")
 
 fn validate_path(path: &str) -> Result<()> {
     if !path.starts_with('/') || path.len() > 4096 || path.chars().any(char::is_control) {
-        bail!("Gunakan path absolut Linux tanpa karakter kontrol.");
+        bail!("{}", crate::i18n::tr("Use an absolute Linux path without control characters.", "Gunakan path absolut Linux tanpa karakter kontrol."));
     }
     Ok(())
 }
 
 impl Request {
     pub fn validate(&self) -> Result<()> {
+        use crate::i18n::tr;
         match self {
             Self::CreateFile { path } | Self::CreateFolder { path } | Self::Stat { path } => validate_path(path)?,
             Self::Delete { path, .. } => validate_path(path)?,
             Self::Rename { from, to } | Self::Copy { from, to, .. } => { validate_path(from)?; validate_path(to)?; }
             Self::Upload { path, data } => {
                 validate_path(path)?;
-                if data.len() > UPLOAD_MAX_BYTES { bail!("File melebihi batas unggah {} MiB.", UPLOAD_MAX_BYTES / 1024 / 1024); }
+                if data.len() > UPLOAD_MAX_BYTES { bail!("{} {} MiB.", tr("File exceeds the upload limit of", "File melebihi batas unggah"), UPLOAD_MAX_BYTES / 1024 / 1024); }
             }
             Self::Chmod { path, mode, .. } => {
                 validate_path(path)?;
-                if *mode > 0o777 { bail!("Mode izin tidak valid."); }
+                if *mode > 0o777 { bail!("{}", tr("Invalid permission mode.", "Mode izin tidak valid.")); }
             }
         }
         Ok(())
@@ -86,23 +87,25 @@ impl Request {
 }
 
 pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Result<Reply> {
+    use crate::i18n::tr;
     request.validate()?;
+    let lang = crate::i18n::current().code();
     if let Request::Delete { path, recursive, sudo: true } = &request {
         let flag = if *recursive { "-rf" } else { "-f" };
         let command = format!("sudo -n rm {flag} -- {} && echo 'AWAN_FS_V1 OK'", quote(path));
         channel.exec(true, command).await?;
         channel.eof().await?;
         let output = crate::remote_file::receive(channel).await?;
-        let output = String::from_utf8(output).context("Respons operasi file tidak valid")?;
-        if output.trim() != "AWAN_FS_V1 OK" { bail!("Respons operasi file tidak dikenali"); }
+        let output = String::from_utf8(output).context(tr("Invalid file operation response", "Respons operasi file tidak valid"))?;
+        if output.trim() != "AWAN_FS_V1 OK" { bail!("{}", tr("Unrecognized file operation response", "Respons operasi file tidak dikenali")); }
         return Ok(Reply::Deleted { path: path.clone() });
     }
     if let Request::Stat { path } = &request {
-        let command = format!("python3 -c {} stat {}", quote(SCRIPT), quote(path));
+        let command = format!("AWAN_LANG={lang} python3 -c {} stat {}", quote(SCRIPT), quote(path));
         channel.exec(true, command).await?;
         channel.eof().await?;
         let output = crate::remote_file::receive(channel).await?;
-        let text = String::from_utf8(output).context("Respons info file tidak valid")?;
+        let text = String::from_utf8(output).context(tr("Invalid file info response", "Respons info file tidak valid"))?;
         let info = parse_file_info(&text)?;
         return Ok(Reply::Stat(info));
     }
@@ -125,7 +128,7 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
         }
         Request::Stat { .. } => unreachable!("handled above"),
     };
-    let mut command = format!("python3 -c {} {}", quote(SCRIPT), quote(action));
+    let mut command = format!("AWAN_LANG={lang} python3 -c {} {}", quote(SCRIPT), quote(action));
     for arg in &args {
         command.push(' ');
         command.push_str(&quote(arg));
@@ -136,14 +139,14 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
     if let Some(data) = payload { channel.data(&data[..]).await?; }
     channel.eof().await?;
     let output = crate::remote_file::receive(channel).await?;
-    let output = String::from_utf8(output).context("Respons operasi file tidak valid")?;
-    if output.trim() != "AWAN_FS_V1 OK" { bail!("Respons operasi file tidak dikenali"); }
+    let output = String::from_utf8(output).context(tr("Invalid file operation response", "Respons operasi file tidak valid"))?;
+    if output.trim() != "AWAN_FS_V1 OK" { bail!("{}", tr("Unrecognized file operation response", "Respons operasi file tidak dikenali")); }
     Ok(reply)
 }
 
 fn unhex(value: &str) -> Result<String> {
     if value.len() % 2 != 0 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("Format heksadesimal tidak valid");
+        bail!("{}", crate::i18n::tr("Invalid hexadecimal format", "Format heksadesimal tidak valid"));
     }
     let bytes = (0..value.len())
         .step_by(2)
@@ -153,11 +156,12 @@ fn unhex(value: &str) -> Result<String> {
 }
 
 fn parse_file_info(text: &str) -> Result<FileInfo> {
+    use crate::i18n::tr;
     let line = text.lines().find(|l| l.starts_with("AWAN_STAT_V1\t"))
-        .context("Respons info file tidak ditemukan")?;
+        .context(tr("File info response not found", "Respons info file tidak ditemukan"))?;
     let parts: Vec<&str> = line.split('\t').collect();
     if parts.len() < 20 {
-        bail!("Respons info file tidak lengkap");
+        bail!("{}", tr("Incomplete file info response", "Respons info file tidak lengkap"));
     }
     let path = unhex(parts[1])?;
     let name = unhex(parts[2])?;
@@ -209,6 +213,9 @@ fn parse_file_info(text: &str) -> Result<FileInfo> {
 // replace an existing path, rename/copy refuse an existing destination.
 const SCRIPT: &str = r#"import os, sys, shutil, stat, datetime
 
+ID = os.environ.get('AWAN_LANG') == 'id'
+def tr(en, id_s): return id_s if ID else en
+
 LIMIT = 25 * 1024 * 1024
 args = sys.argv[1:]
 
@@ -220,7 +227,7 @@ def fail(message):
     sys.exit(1)
 
 if not args:
-    fail('Perintah operasi file tidak lengkap.')
+    fail(tr('Incomplete file operation command.', 'Perintah operasi file tidak lengkap.'))
 action, rest = args[0], args[1:]
 
 try:
@@ -229,21 +236,21 @@ try:
         try:
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
         except FileExistsError:
-            fail('Sudah ada file atau folder dengan nama itu.')
+            fail(tr('A file or folder with that name already exists.', 'Sudah ada file atau folder dengan nama itu.'))
         except FileNotFoundError:
-            fail('Folder induk tidak ditemukan.')
+            fail(tr('Parent folder not found.', 'Folder induk tidak ditemukan.'))
         except PermissionError:
-            fail('Tidak ada izin membuat file di folder ini.')
+            fail(tr('No permission to create a file in this folder.', 'Tidak ada izin membuat file di folder ini.'))
     elif action == 'mkdir':
         (path,) = rest
         try:
             os.makedirs(path, exist_ok=False)
         except FileExistsError:
-            fail('Sudah ada file atau folder dengan nama itu.')
+            fail(tr('A file or folder with that name already exists.', 'Sudah ada file atau folder dengan nama itu.'))
         except FileNotFoundError:
-            fail('Folder induk tidak ditemukan.')
+            fail(tr('Parent folder not found.', 'Folder induk tidak ditemukan.'))
         except PermissionError:
-            fail('Tidak ada izin membuat folder di sini.')
+            fail(tr('No permission to create a folder here.', 'Tidak ada izin membuat folder di sini.'))
     elif action == 'rm':
         path, recursive = rest
         try:
@@ -253,9 +260,9 @@ try:
             else:
                 os.remove(path)
         except FileNotFoundError:
-            fail('File atau folder tidak ditemukan.')
+            fail(tr('File or folder not found.', 'File atau folder tidak ditemukan.'))
         except IsADirectoryError:
-            fail('Ini folder; hapus sebagai folder, bukan file.')
+            fail(tr('This is a folder; delete it as a folder, not a file.', 'Ini folder; hapus sebagai folder, bukan file.'))
         except PermissionError:
             owner = 'root'
             current_user = 'user'
@@ -282,17 +289,17 @@ try:
     elif action == 'rename':
         source, destination = rest
         if os.path.lexists(destination):
-            fail('Tujuan sudah ada.')
+            fail(tr('Destination already exists.', 'Tujuan sudah ada.'))
         try:
             os.rename(source, destination)
         except FileNotFoundError:
-            fail('Sumber tidak ditemukan.')
+            fail(tr('Source not found.', 'Sumber tidak ditemukan.'))
         except PermissionError:
-            fail('Tidak ada izin mengubah nama atau memindahkan.')
+            fail(tr('No permission to rename or move.', 'Tidak ada izin mengubah nama atau memindahkan.'))
     elif action == 'copy':
         source, destination, recursive = rest
         if os.path.lexists(destination):
-            fail('Tujuan sudah ada.')
+            fail(tr('Destination already exists.', 'Tujuan sudah ada.'))
         try:
             info = os.lstat(source)
             if recursive == '1' and stat.S_ISDIR(info.st_mode):
@@ -300,16 +307,16 @@ try:
             else:
                 shutil.copy2(source, destination, follow_symlinks=False)
         except FileNotFoundError:
-            fail('Sumber tidak ditemukan.')
+            fail(tr('Source not found.', 'Sumber tidak ditemukan.'))
         except PermissionError:
-            fail('Tidak ada izin menyalin.')
+            fail(tr('No permission to copy.', 'Tidak ada izin menyalin.'))
     elif action == 'upload':
         (path,) = rest
         if os.path.lexists(path):
-            fail('File sudah ada di tujuan.')
+            fail(tr('File already exists at destination.', 'File sudah ada di tujuan.'))
         data = sys.stdin.buffer.read(LIMIT + 1)
         if len(data) > LIMIT:
-            fail('File melebihi batas ukuran unggah.')
+            fail(tr('File exceeds upload size limit.', 'File melebihi batas ukuran unggah.'))
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             with os.fdopen(fd, 'wb') as target:
@@ -317,11 +324,11 @@ try:
                 target.flush()
                 os.fsync(target.fileno())
         except FileExistsError:
-            fail('File sudah ada di tujuan.')
+            fail(tr('File already exists at destination.', 'File sudah ada di tujuan.'))
         except FileNotFoundError:
-            fail('Folder tujuan tidak ditemukan.')
+            fail(tr('Destination folder not found.', 'Folder tujuan tidak ditemukan.'))
         except PermissionError:
-            fail('Tidak ada izin menulis di folder tujuan.')
+            fail(tr('No permission to write to the destination folder.', 'Tidak ada izin menulis di folder tujuan.'))
     elif action == 'chmod':
         path, mode, recursive = rest
         mode = int(mode, 8) & 0o777
@@ -351,11 +358,11 @@ try:
                         except PermissionError:
                             failed += 1
                 if failed:
-                    fail('Izin diubah sebagian; %d item tidak dapat diubah (bukan milik akun ini).' % failed)
+                    fail(tr('Permissions partially updated; %d item(s) could not be changed (not owned by this account).', 'Izin diubah sebagian; %d item tidak dapat diubah (bukan milik akun ini).') % failed)
         except FileNotFoundError:
-            fail('File atau folder tidak ditemukan.')
+            fail(tr('File or folder not found.', 'File atau folder tidak ditemukan.'))
         except PermissionError:
-            fail('Tidak ada izin mengubah izin akses (hanya pemilik atau root yang bisa).')
+            fail(tr('No permission to change permissions (owner or root only).', 'Tidak ada izin mengubah izin akses (hanya pemilik atau root yang bisa).'))
     elif action == 'stat':
         (path,) = rest
         try:
@@ -466,11 +473,11 @@ try:
             sys.stdout.write('AWAN_STAT_V1\t' + '\t'.join(fields) + '\n')
             sys.exit(0)
         except FileNotFoundError:
-            fail('File atau folder tidak ditemukan.')
+            fail(tr('File or folder not found.', 'File atau folder tidak ditemukan.'))
         except PermissionError:
-            fail('Tidak ada izin membaca status file.')
+            fail(tr('No permission to read file status.', 'Tidak ada izin membaca status file.'))
     else:
-        fail('Perintah operasi file tidak dikenali.')
+        fail(tr('Unrecognized file operation command.', 'Perintah operasi file tidak dikenali.'))
 except ValueError as error:
     fail(str(error))
 print('AWAN_FS_V1 OK')

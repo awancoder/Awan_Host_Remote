@@ -236,24 +236,20 @@ impl Action {
     /// The shell command, built only from validated values; run on its own
     /// exec channel (no PTY) with output streamed back to the page.
     pub fn command(&self) -> Result<String> {
+        use crate::i18n::tr;
         let script = match self {
             Self::Logs(name) | Self::Restart(name) | Self::Stop(name) | Self::Start(name) => {
-                if !valid_name(name) { bail!("Nama container tidak valid"); }
+                if !valid_name(name) { bail!("{}", tr("Invalid container name", "Nama container tidak valid")); }
                 let verb = match self { Self::Logs(_) => "logs --tail 300 --follow", Self::Restart(_) => "restart", Self::Stop(_) => "stop", _ => "start" };
                 format!("docker {verb} {}", quote(name))
             }
             Self::Exec { container, command } => {
-                if !valid_name(container) { bail!("Nama container tidak valid"); }
-                if command.trim().is_empty() || command.len() > 4096 || command.chars().any(char::is_control) { bail!("Perintah tidak valid"); }
+                if !valid_name(container) { bail!("{}", tr("Invalid container name", "Nama container tidak valid")); }
+                if command.trim().is_empty() || command.len() > 4096 || command.chars().any(char::is_control) { bail!("{}", tr("Invalid command", "Perintah tidak valid")); }
                 format!("docker exec {} sh -c {}", quote(container), quote(command))
             }
             Self::Backup { container, kind } => {
-                if !valid_name(container) { bail!("Nama container tidak valid"); }
-                // Runs inside the container with the container's own root
-                // password variable, so the password is never typed, shown,
-                // or sent from this app. The dump goes to stdout, which the
-                // app writes to the chosen local file; stderr stays separate
-                // so error text never ends up inside the .sql file.
+                if !valid_name(container) { bail!("{}", tr("Invalid container name", "Nama container tidak valid")); }
                 let dump = match kind {
                     DbKind::MySql => r#"pw="${MARIADB_ROOT_PASSWORD:-${MYSQL_ROOT_PASSWORD:-}}"; f="${MARIADB_ROOT_PASSWORD_FILE:-${MYSQL_ROOT_PASSWORD_FILE:-}}"; if [ -z "$pw" ] && [ -n "$f" ]; then pw=$(cat "$f"); fi; if command -v mariadb-dump >/dev/null 2>&1; then d=mariadb-dump; else d=mysqldump; fi; MYSQL_PWD="$pw" exec "$d" -uroot --all-databases --single-transaction --routines --events"#,
                     DbKind::Postgres => r#"exec pg_dumpall -U "${POSTGRES_USER:-postgres}""#,
@@ -261,8 +257,8 @@ impl Action {
                 return Ok(docker_shell(&format!("docker exec {} sh -c {}", quote(container), quote(dump))));
             }
             Self::BackupTable { container, kind, db, schema, table, format } => {
-                if !valid_name(container) { bail!("Nama container tidak valid"); }
-                if !valid_table_name(db) || !valid_table_name(table) { bail!("Nama database atau tabel tidak valid"); }
+                if !valid_name(container) { bail!("{}", tr("Invalid container name", "Nama container tidak valid")); }
+                if !valid_table_name(db) || !valid_table_name(table) { bail!("{}", tr("Invalid database or table name", "Nama database atau tabel tidak valid")); }
                 let dump = match (kind, format) {
                     (DbKind::MySql, TableFormat::Sql) => {
                         format!(
@@ -303,32 +299,32 @@ impl Action {
                 let base = compose_base(project)?;
                 match service {
                     Some(service) if valid_name(service) => format!("{base} up -d --build {}", quote(service)),
-                    Some(_) => bail!("Nama service tidak valid"),
+                    Some(_) => bail!("{}", tr("Invalid service name", "Nama service tidak valid")),
                     None => format!("{base} up -d --build"),
                 }
             }
             Self::ComposeDown(project) => format!("{} down", compose_base(project)?),
             Self::NetworkCreate(name) => {
-                if !valid_name(name) { bail!("Nama network hanya boleh huruf, angka, titik, garis bawah, dan tanda hubung."); }
-                // An existing network is reported as such, not as a failure.
+                if !valid_name(name) { bail!("{}", tr("Network name may only contain letters, numbers, dots, underscores, and hyphens.", "Nama network hanya boleh huruf, angka, titik, garis bawah, dan tanda hubung.")); }
+                let m_exists = tr("already exists.", "sudah ada.");
                 format!(
-                    "if docker network inspect {name} >/dev/null 2>&1; then printf '[Awan] Network %s sudah ada.\\n' {name}; \
+                    "if docker network inspect {name} >/dev/null 2>&1; then printf '[Awan] Network %s {m_exists}\\n' {name}; \
                      else docker network create {name}; fi",
                     name = quote(name),
                 )
             }
             Self::ImagePull(image) | Self::ImageRemove(image) => {
-                if !valid_image(image) { bail!("Nama image tidak valid"); }
+                if !valid_image(image) { bail!("{}", tr("Invalid image name", "Nama image tidak valid")); }
                 let verb = if matches!(self, Self::ImagePull(_)) { "pull" } else { "image rm" };
                 format!("docker {verb} {}", quote(image))
             }
             Self::ImagePrune { all } => format!("docker image prune -f{}", if *all { " -a" } else { "" }),
             Self::ContainerRemove(name) => {
-                if !valid_name(name) { bail!("Nama container tidak valid"); }
+                if !valid_name(name) { bail!("{}", tr("Invalid container name", "Nama container tidak valid")); }
                 format!("docker rm {}", quote(name))
             }
             Self::VolumeCreate(name) | Self::VolumeRemove(name) => {
-                if !valid_name(name) { bail!("Nama volume hanya boleh huruf, angka, titik, garis bawah, dan tanda hubung."); }
+                if !valid_name(name) { bail!("{}", tr("Volume name may only contain letters, numbers, dots, underscores, and hyphens.", "Nama volume hanya boleh huruf, angka, titik, garis bawah, dan tanda hubung.")); }
                 let verb = if matches!(self, Self::VolumeCreate(_)) { "create" } else { "rm" };
                 format!("docker volume {verb} {}", quote(name))
             }
@@ -342,8 +338,9 @@ impl Action {
 /// group after this SSH login does not have that group in this session yet;
 /// `sg docker` applies it to this one command, so no reconnect is needed.
 pub(crate) fn docker_shell(script: &str) -> String {
+    let lang = crate::i18n::current().code();
     let wrapper = format!(
-        "S={}; if ! id -nG | tr ' ' '\\n' | grep -qx docker \
+        "export AWAN_LANG={lang}; S={}; if ! id -nG | tr ' ' '\\n' | grep -qx docker \
          && getent group docker 2>/dev/null | cut -d: -f4 | tr ',' '\\n' | grep -qx \"$(id -un)\" \
          && command -v sg >/dev/null 2>&1; then exec sg docker -c \"$S\"; else exec /bin/sh -c \"$S\"; fi",
         quote(script),
@@ -354,11 +351,12 @@ pub(crate) fn docker_shell(script: &str) -> String {
 /// `cd <project dir> && docker compose -p <name> -f <file>...`, using the
 /// exact files Compose recorded so overrides/non-default names still apply.
 fn compose_base(project: &Project) -> Result<String> {
-    if !valid_name(&project.name) { bail!("Nama project tidak valid"); }
-    if !valid_path(&project.working_dir) { bail!("Folder project tidak valid"); }
+    use crate::i18n::tr;
+    if !valid_name(&project.name) { bail!("{}", tr("Invalid project name", "Nama project tidak valid")); }
+    if !valid_path(&project.working_dir) { bail!("{}", tr("Invalid project folder", "Folder project tidak valid")); }
     let mut command = format!("cd -- {} && docker compose -p {}", quote(&project.working_dir), quote(&project.name));
     for file in &project.config_files {
-        if !valid_path(file) { bail!("File compose tidak valid"); }
+        if !valid_path(file) { bail!("{}", tr("Invalid compose file", "File compose tidak valid")); }
         command.push_str(" -f ");
         command.push_str(&quote(file));
     }
@@ -366,7 +364,11 @@ fn compose_base(project: &Project) -> Result<String> {
 }
 
 const LIST: &str = r#"if ! command -v docker >/dev/null 2>&1; then
-    printf '[Awan] Docker belum terpasang di server. Pasang Docker Engine dari halaman Applications.\n' >&2
+    if [ "${AWAN_LANG:-en}" = "id" ]; then
+        printf '[Awan] Docker belum terpasang di server. Pasang Docker Engine dari halaman Applications.\n' >&2
+    else
+        printf '[Awan] Docker is not installed on the server. Install Docker Engine from the Applications page.\n' >&2
+    fi
     exit 2
 fi
 docker ps -a --no-trunc --format '{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Ports}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}\t{{.Label "com.docker.compose.project.working_dir"}}\t{{.Label "com.docker.compose.project.config_files"}}'
@@ -375,6 +377,7 @@ docker ps -a --no-trunc --format '{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}
 /// Runs a read-only script and returns its stdout (at most 4 MiB), or its
 /// stderr as the error when it exits non-zero.
 async fn collect(channel: &mut Channel<client::Msg>, script: &str, failure: &str) -> Result<String> {
+    use crate::i18n::tr;
     channel.exec(true, docker_shell(script)).await?;
     channel.eof().await?;
     let mut output = Vec::new();
@@ -383,7 +386,7 @@ async fn collect(channel: &mut Channel<client::Msg>, script: &str, failure: &str
     while let Some(message) = channel.wait().await {
         match message {
             ChannelMsg::Data { data } => {
-                if output.len() + data.len() > 4 * 1024 * 1024 { bail!("Keluaran Docker melebihi batas 4 MiB"); }
+                if output.len() + data.len() > 4 * 1024 * 1024 { bail!("{}", tr("Docker output exceeded the 4 MiB limit", "Keluaran Docker melebihi batas 4 MiB")); }
                 output.extend_from_slice(&data);
             }
             ChannelMsg::ExtendedData { data, .. } => {
@@ -399,7 +402,7 @@ async fn collect(channel: &mut Channel<client::Msg>, script: &str, failure: &str
         let message = String::from_utf8_lossy(&errors).trim().to_string();
         bail!("{}", if message.is_empty() { failure.to_owned() } else { message });
     }
-    String::from_utf8(output).context("Keluaran Docker bukan UTF-8")
+    String::from_utf8(output).context(tr("Docker output is not valid UTF-8", "Keluaran Docker bukan UTF-8"))
 }
 
 /// One running container's resource use, from `docker stats`.
@@ -425,7 +428,11 @@ pub struct Stats {
 }
 
 const STATS: &str = r#"if ! command -v docker >/dev/null 2>&1; then
-    printf '[Awan] Docker belum terpasang di server.\n' >&2
+    if [ "${AWAN_LANG:-en}" = "id" ]; then
+        printf '[Awan] Docker belum terpasang di server.\n' >&2
+    else
+        printf '[Awan] Docker is not installed on the server.\n' >&2
+    fi
     exit 2
 fi
 printf 'CORES\t%s\n' "$(nproc 2>/dev/null || echo 1)"
@@ -448,7 +455,7 @@ fn parse_size(text: &str) -> u64 {
 
 /// One `docker stats` sample (takes about two seconds on the server).
 pub async fn stats(channel: &mut Channel<client::Msg>) -> Result<Stats> {
-    let text = collect(channel, STATS, "Statistik container tidak dapat dibaca.").await?;
+    let text = collect(channel, STATS, crate::i18n::tr("Unable to read container stats.", "Statistik container tidak dapat dibaca.")).await?;
     let percent = |value: &str| value.trim().trim_end_matches('%').parse::<f32>().unwrap_or(0.);
     let mut stats = Stats { cores: 1, ..Stats::default() };
     for line in text.lines() {
@@ -473,7 +480,7 @@ pub async fn stats(channel: &mut Channel<client::Msg>) -> Result<Stats> {
 }
 
 pub async fn list(channel: &mut Channel<client::Msg>) -> Result<Vec<Container>> {
-    let text = collect(channel, LIST, "Daftar container tidak dapat dibaca.").await?;
+    let text = collect(channel, LIST, crate::i18n::tr("Unable to read container list.", "Daftar container tidak dapat dibaca.")).await?;
     let mut containers = Vec::new();
     for line in text.lines().filter(|line| !line.is_empty()) {
         let fields: Vec<&str> = line.split('\t').collect();
@@ -555,7 +562,11 @@ pub struct Resources {
 /// Images, volumes, which containers use them, and disk usage. `system df`
 /// can be slow on a busy host, so it is bounded and allowed to fail.
 const RESOURCES: &str = r#"if ! command -v docker >/dev/null 2>&1; then
-    printf '[Awan] Docker belum terpasang di server. Pasang Docker Engine dari halaman Applications.\n' >&2
+    if [ "${AWAN_LANG:-en}" = "id" ]; then
+        printf '[Awan] Docker belum terpasang di server. Pasang Docker Engine dari halaman Applications.\n' >&2
+    else
+        printf '[Awan] Docker is not installed on the server. Install Docker Engine from the Applications page.\n' >&2
+    fi
     exit 2
 fi
 printf 'S\tIMAGES\n'
@@ -571,7 +582,7 @@ exit 0
 "#;
 
 pub async fn resources(channel: &mut Channel<client::Msg>) -> Result<Resources> {
-    let text = collect(channel, RESOURCES, "Daftar image dan volume tidak dapat dibaca.").await?;
+    let text = collect(channel, RESOURCES, crate::i18n::tr("Unable to read images and volumes.", "Daftar image dan volume tidak dapat dibaca.")).await?;
     let mut resources = Resources::default();
     let mut users: Vec<(String, String, Vec<String>)> = Vec::new();
     let mut section = "";
@@ -626,6 +637,7 @@ pub struct State {
     /// The running action only streams logs, so the page offers Close
     /// (stop + hide) instead of Stop.
     pub follow: bool,
+    pub log_container: Option<String>,
     pub output: String,
     pub result: Option<Result<(), String>>,
     /// Bumped on new output so the page can keep the log scrolled down.
@@ -672,6 +684,7 @@ impl State {
         self.stopping = false;
         self.title = title;
         self.follow = false;
+        self.log_container = None;
         self.downloaded = None;
         self.saved_to = None;
         self.output.clear();

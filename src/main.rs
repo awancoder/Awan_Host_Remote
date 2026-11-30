@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod caddy;
 mod docker;
 mod docker_access;
 mod docker_db;
@@ -8,6 +9,7 @@ mod git_auth;
 mod i18n;
 mod model;
 mod host_store;
+mod mcp;
 mod packages;
 mod remote_file;
 mod remote_directory;
@@ -52,6 +54,11 @@ impl gpui_kit::AssetSource for AppAssets {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--mcp") {
+        mcp::run();
+        return;
+    }
+
     gpui_kit::application()
         // Embedded Lucide catalog augmented with country flag SVGs.
         .with_assets(AppAssets)

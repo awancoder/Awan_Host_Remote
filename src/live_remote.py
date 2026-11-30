@@ -12,6 +12,10 @@ import time
 
 LIMIT = 2 * 1024 * 1024
 rows = []
+ID_LANG = os.environ.get('AWAN_LANG') == 'id'
+
+def tr(en, id_s):
+    return id_s if ID_LANG else en
 
 def run(args, env=None):
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -24,7 +28,7 @@ def run(args, env=None):
     try:
         while selector.get_map():
             if time.monotonic() > deadline:
-                raise ValueError('Perintah server melewati batas 15 detik.')
+                raise ValueError(tr('Server command exceeded the 15-second limit.', 'Perintah server melewati batas 15 detik.'))
             for key, _ in selector.select(0.2):
                 block = os.read(key.fileobj.fileno(), 8192)
                 if not block:
@@ -32,10 +36,10 @@ def run(args, env=None):
                 else:
                     key.data.extend(block)
                     if len(output) + len(errors) > LIMIT:
-                        raise ValueError('Output melebihi 2 MiB. Persempit pilihan data.')
+                        raise ValueError(tr('Output exceeded 2 MiB. Narrow down the data selection.', 'Output melebihi 2 MiB. Persempit pilihan data.'))
         code = process.wait(timeout=max(0.1, deadline - time.monotonic()))
         if code:
-            raise ValueError(errors[:8192].decode('utf-8', 'replace') or 'Perintah gagal: exit ' + str(code))
+            raise ValueError(errors[:8192].decode('utf-8', 'replace') or tr('Command failed: exit ', 'Perintah gagal: exit ') + str(code))
         return output.decode('utf-8')
     finally:
         selector.close()
@@ -86,7 +90,8 @@ def summary():
     except (OSError, ValueError) as error:
         add('addresses_error', str(error))
     add('kernel', platform.release() + ' / ' + platform.machine())
-    add('cores', os.cpu_count() or 'Tidak tersedia')
+    add('cores', os.cpu_count() or tr('Not available', 'Tidak tersedia'))
+    info = {}
     try:
         with open('/etc/os-release') as source:
             info = dict(line.rstrip().split('=', 1) for line in source if '=' in line)
@@ -103,7 +108,7 @@ def summary():
                 if key.strip().lower() in ('model name', 'hardware', 'model', 'cpu model'):
                     model = value.strip()
                     break
-        add('cpu_model', model or 'Tidak tersedia')
+        add('cpu_model', model or tr('Not available', 'Tidak tersedia'))
     except OSError as error:
         add('cpu_model_error', str(error))
     try:
@@ -112,7 +117,7 @@ def summary():
         second = cpu_sample()
         total = second[0] - first[0]
         if total <= 0:
-            raise ValueError('Sampel CPU belum tersedia.')
+            raise ValueError(tr('CPU sample is not available yet.', 'Sampel CPU belum tersedia.'))
         add('cpu', round(max(0, min(100, 100 * (1 - (second[1] - first[1]) / total))), 1))
     except (OSError, ValueError, IndexError) as error:
         add('cpu_error', str(error))
@@ -174,16 +179,44 @@ def summary():
             elif process.returncode == 100:
                 count = sum(1 for line in process.stdout.decode('utf-8', 'replace').splitlines() if line.strip())
             else:
-                raise ValueError('dnf check-update gagal: exit ' + str(process.returncode))
+                raise ValueError(tr('dnf check-update failed: exit ', 'dnf check-update gagal: exit ') + str(process.returncode))
         if count is None:
-            add('updates_error', 'Package manager APT atau DNF tidak ditemukan di server.')
+            add('updates_error', tr('Neither APT nor DNF package manager was found on the server.', 'Package manager APT atau DNF tidak ditemukan di server.'))
         else:
             add('updates_available', count)
     except subprocess.TimeoutExpired:
-        add('updates_error', 'Pemeriksaan update melewati batas waktu.')
+        add('updates_error', tr('Update check timed out.', 'Pemeriksaan update melewati batas waktu.'))
     except (OSError, ValueError) as error:
         add('updates_error', str(error))
     add('reboot_required', '1' if os.path.exists('/var/run/reboot-required') else '0')
+    try:
+        os_upgrade = ''
+        cache_path = '/var/lib/ubuntu-release-upgrader/release-upgrade-available'
+        text = ''
+        if os.path.isfile(cache_path):
+            with open(cache_path, 'r', encoding='utf-8', errors='replace') as f:
+                text = f.read()
+        elif shutil.which('do-release-upgrade'):
+            proc = subprocess.run(['do-release-upgrade', '-c'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+            text = proc.stdout or ''
+        for line in text.splitlines():
+            if 'New release' in line and 'available' in line:
+                if "'" in line:
+                    parts = line.split("'")
+                    if len(parts) >= 2 and parts[1].strip():
+                        os_upgrade = parts[1].strip()
+                        break
+                os_upgrade = line.strip()
+                break
+        if os_upgrade:
+            current_os = info.get('PRETTY_NAME', '').strip('"') + ' ' + info.get('VERSION_ID', '').strip('"')
+            release_num = os_upgrade.split()[0] if os_upgrade.split() else os_upgrade
+            if os_upgrade in current_os or (release_num and release_num in info.get('VERSION_ID', '').strip('"')):
+                os_upgrade = ''
+        if os_upgrade:
+            add('os_upgrade', os_upgrade)
+    except Exception:
+        pass
     try:
         with open('/proc/uptime') as source:
             add('uptime', int(float(source.read().split()[0])))
@@ -239,7 +272,7 @@ def sysstat_enabled():
 
 def history(seconds):
     if seconds not in HISTORY_RANGES:
-        raise ValueError('Rentang riwayat tidak dikenal.')
+        raise ValueError(tr('Unknown history range.', 'Rentang riwayat tidak dikenal.'))
     add('range', seconds)
     now = int(time.time())
     add('now', now)
@@ -318,7 +351,7 @@ def ports():
         for line in output.splitlines():
             fields = line.split(None, 6)
             if len(fields) >= 6:
-                rows.append(['socket', fields[0].upper(), fields[1], fields[4], fields[6] if len(fields) == 7 else 'Tidak tersedia / izin terbatas'])
+                rows.append(['socket', fields[0].upper(), fields[1], fields[4], fields[6] if len(fields) == 7 else tr('Not available / limited permissions', 'Tidak tersedia / izin terbatas')])
     except (OSError, ValueError) as error:
         add('socket_error', str(error))
     found = False
@@ -333,7 +366,7 @@ def ports():
         except (OSError, ValueError) as error:
             rows.append(['firewall_error', name, str(error)])
     if not found:
-        add('firewall_error', 'UFW atau firewalld tidak ditemukan; status akses tidak dapat disimpulkan dari socket.')
+        add('firewall_error', tr('Neither UFW nor firewalld was found; access status cannot be inferred from sockets.', 'UFW atau firewalld tidak ditemukan; status akses tidak dapat disimpulkan dari socket.'))
 
 try:
     raw = sys.stdin.buffer.read(100000)

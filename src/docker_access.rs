@@ -14,16 +14,17 @@ pub struct Access {
 }
 
 pub async fn check(channel: &mut Channel<client::Msg>) -> Result<Access> {
+    use crate::i18n::tr;
     channel.exec(true, format!("/bin/sh -c '{}'", SCRIPT.replace('\'', "'\"'\"'"))).await?;
     channel.eof().await?;
     let output = crate::remote_file::receive(channel).await?;
-    let output = String::from_utf8(output).context("Respons pemeriksaan Docker tidak valid")?;
-    let line = output.lines().find(|line| line.starts_with("AWAN_DOCKER_V1\t")).context("Respons pemeriksaan Docker tidak dikenali")?;
+    let output = String::from_utf8(output).context(tr("Invalid Docker check response", "Respons pemeriksaan Docker tidak valid"))?;
+    let line = output.lines().find(|line| line.starts_with("AWAN_DOCKER_V1\t")).context(tr("Unrecognized Docker check response", "Respons pemeriksaan Docker tidak dikenali"))?;
     let fields: Vec<&str> = line.split('\t').collect();
-    let [_, installed, compose, member, user] = fields.as_slice() else { bail!("Respons pemeriksaan Docker tidak dikenali"); };
+    let [_, installed, compose, member, user] = fields.as_slice() else { bail!("{}", tr("Unrecognized Docker check response", "Respons pemeriksaan Docker tidak dikenali")); };
     let flag = |value: &str| value == "1";
     if user.is_empty() || user.len() > 64 || !user.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.$".contains(&c)) {
-        bail!("Nama akun dari server tidak valid");
+        bail!("{}", tr("Invalid account name from server", "Nama akun dari server tidak valid"));
     }
     Ok(Access { installed: flag(*installed), compose: flag(*compose), member: flag(*member), user: (*user).to_owned() })
 }

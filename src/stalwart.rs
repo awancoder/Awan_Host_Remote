@@ -30,8 +30,9 @@ pub fn domain_of(hostname: &str) -> Option<&str> {
 }
 
 pub async fn check(channel: &mut Channel<client::Msg>, request: Request) -> Result<crate::live::Report> {
-    if !crate::docker::valid_name(&request.container) { bail!("Nama container tidak valid"); }
-    if !valid_hostname(&request.hostname) || !valid_hostname(&request.domain) { bail!("Hostname atau domain tidak valid"); }
+    use crate::i18n::tr;
+    if !crate::docker::valid_name(&request.container) { bail!("{}", tr("Invalid container name", "Nama container tidak valid")); }
+    if !valid_hostname(&request.hostname) || !valid_hostname(&request.domain) { bail!("{}", tr("Invalid hostname or domain", "Hostname atau domain tidak valid")); }
     let command = crate::docker::docker_shell(&crate::live::python_command(include_str!("stalwart_remote.py")));
     let fields = [request.container, request.hostname, request.domain, request.address];
     crate::live::run_script(channel, command, "check", &fields).await

@@ -11,6 +11,41 @@
 //! examples) are left as plain literals at their call site rather than
 //! duplicated here with no real translation.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static CURRENT_LANG: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_current(lang: Language) {
+    let v = match lang {
+        Language::English => 0,
+        Language::Indonesian => 1,
+    };
+    CURRENT_LANG.store(v, Ordering::Relaxed);
+}
+
+pub fn current() -> Language {
+    match CURRENT_LANG.load(Ordering::Relaxed) {
+        1 => Language::Indonesian,
+        _ => Language::English,
+    }
+}
+
+/// Selects between English (`en`) and Indonesian (`id`) using the active UI language.
+pub fn tr<'a>(en: &'a str, id: &'a str) -> &'a str {
+    match current() {
+        Language::English => en,
+        Language::Indonesian => id,
+    }
+}
+
+/// Selects between English (`en`) and Indonesian (`id`) for an explicit `lang`.
+pub fn tr_lang<'a>(lang: Language, en: &'a str, id: &'a str) -> &'a str {
+    match lang {
+        Language::English => en,
+        Language::Indonesian => id,
+    }
+}
+
 pub const FLAG_ID_SVG: &str = include_str!("../assets/flags/id.svg");
 pub const FLAG_EN_SVG: &str = include_str!("../assets/flags/en.svg");
 
@@ -78,6 +113,7 @@ impl Language {
     /// permissions) is silently ignored - the app keeps working for the
     /// session, it just re-detects next launch instead of remembering.
     pub fn persist(self) {
+        set_current(self);
         let Some(path) = settings_path() else {
             return;
         };
@@ -85,31 +121,6 @@ impl Language {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(path, self.code());
-    }
-
-    /// Best-effort system-locale detection, used only when nothing was saved
-    /// yet. Checks the POSIX locale environment variables first (set in Git
-    /// Bash / WSL / Linux / macOS), then the Windows UI language. Anything
-    /// other than a clear Indonesian match defaults to English.
-    pub fn detect_system() -> Self {
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
-            if let Ok(value) = std::env::var(var) {
-                let value = value.to_ascii_lowercase();
-                if value.starts_with("id") {
-                    return Self::Indonesian;
-                }
-                if value.starts_with("en") {
-                    return Self::English;
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            if windows_locale::is_indonesian() {
-                return Self::Indonesian;
-            }
-        }
-        Self::English
     }
 }
 
@@ -150,22 +161,6 @@ fn legacy_settings_path() -> Option<std::path::PathBuf> {
                 .join("awan-host-remote")
                 .join("language")
         })
-    }
-}
-
-#[cfg(windows)]
-mod windows_locale {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetUserDefaultUILanguage() -> u16;
-    }
-
-    /// `LANG_INDONESIAN` from winnt.h; the primary language id is the low 10
-    /// bits of the LANGID Windows returns.
-    pub fn is_indonesian() -> bool {
-        const LANG_INDONESIAN: u16 = 0x21;
-        let langid = unsafe { GetUserDefaultUILanguage() };
-        (langid & 0x3FF) == LANG_INDONESIAN
     }
 }
 
@@ -260,8 +255,10 @@ pub struct Strings {
 
     // Trust prompt
     pub trust_title: &'static str,
+    pub trust_changed_title: &'static str,
     pub trust_reject: &'static str,
     pub trust_accept: &'static str,
+    pub trust_replace: &'static str,
 
     // Live status row (shared by Summary/Control/Ports/Tools/Databases)
     pub live_badge: &'static str,
@@ -828,8 +825,10 @@ const EN: Strings = Strings {
     terminal_no_shell_hint: "Connect via SSH to open the server shell.",
 
     trust_title: "Verify SSH server",
+    trust_changed_title: "SSH host key changed",
     trust_reject: "Reject",
     trust_accept: "Trust & save",
+    trust_replace: "Replace & trust",
 
     live_badge: "LIVE · SSH",
     offline_badge: "OFFLINE",
@@ -1176,10 +1175,10 @@ const EN: Strings = Strings {
     git_clone_dir_placeholder: "Leave empty to use the repository name",
     git_clone_note: "Runs git clone on the server. For a private repository, set up the SSH login above and use its SSH URL (git@github.com:user/repo.git); password prompts are disabled.",
     git_clone_submit: "Clone",
-    git_clone_invalid_url: "Use an https://, ssh://, git:// or user@host:path repository URL.",
+    git_clone_invalid_url: "Use a Git SSH URL (git@host:user/repo.git or ssh://...). HTTPS URLs are not allowed.",
     git_clone_busy: "Another server operation is still running. Try again once it finishes.",
     git_clone_failed_hint: "Git's own message in the terminal panel shows why - usually a wrong URL, a private repository the server has no access to, or an unknown SSH host key.",
-    git_clone_https_hint: "This HTTPS URL logs in with a username/token, not the server's SSH key, so it fails for private repositories. Use the SSH URL instead:",
+    git_clone_https_hint: "HTTPS URLs are not allowed because cloning uses the server's SSH key. Convert to SSH URL:",
     git_clone_use_ssh: "Use SSH URL",
     git_account_button: "Set up login",
     git_account_manage: "Manage",
@@ -1385,8 +1384,10 @@ const ID: Strings = Strings {
     terminal_no_shell_hint: "Sambungkan SSH untuk membuka shell server.",
 
     trust_title: "Verifikasi server SSH",
+    trust_changed_title: "Host key SSH berubah",
     trust_reject: "Tolak",
     trust_accept: "Percayai & simpan",
+    trust_replace: "Ganti & percayai",
 
     live_badge: "LIVE · SSH",
     offline_badge: "OFFLINE",
@@ -1733,10 +1734,10 @@ const ID: Strings = Strings {
     git_clone_dir_placeholder: "Kosongkan untuk memakai nama repository",
     git_clone_note: "Menjalankan git clone di server. Untuk repository privat, atur login SSH di atas lalu pakai URL SSH-nya (git@github.com:user/repo.git); prompt password dinonaktifkan.",
     git_clone_submit: "Clone",
-    git_clone_invalid_url: "Gunakan URL repository https://, ssh://, git:// atau user@host:path.",
+    git_clone_invalid_url: "Gunakan URL Git SSH (git@host:user/repo.git atau ssh://...). URL HTTPS tidak diperbolehkan.",
     git_clone_busy: "Operasi server lain masih berjalan. Coba lagi setelah selesai.",
     git_clone_failed_hint: "Pesan git di panel terminal menunjukkan penyebabnya - biasanya URL salah, repository privat yang tidak bisa diakses server, atau host key SSH yang belum dikenal.",
-    git_clone_https_hint: "URL HTTPS ini login memakai username/token, bukan SSH key server, sehingga gagal untuk repository privat. Pakai URL SSH:",
+    git_clone_https_hint: "URL HTTPS tidak diperbolehkan karena clone menggunakan SSH key server. Ubah ke URL SSH:",
     git_clone_use_ssh: "Pakai URL SSH",
     git_account_button: "Atur login",
     git_account_manage: "Kelola",
@@ -1934,6 +1935,17 @@ pub fn trust_new_host(lang: Language, host: &str, algorithm: &str, fingerprint: 
     match lang {
         Language::English => format!("New host: {host} ({algorithm})\n{fingerprint}"),
         Language::Indonesian => format!("Host baru: {host} ({algorithm})\n{fingerprint}"),
+    }
+}
+
+pub fn trust_changed_host(lang: Language, host: &str, algorithm: &str, fingerprint: &str, line: usize) -> String {
+    match lang {
+        Language::English => format!(
+            "Warning: the SSH host key for {host} changed (known_hosts line {line}). This is expected after reinstalling the server OS; otherwise it may indicate a man-in-the-middle attack.\n\nNew key ({algorithm}):\n{fingerprint}"
+        ),
+        Language::Indonesian => format!(
+            "Peringatan: host key SSH untuk {host} telah berubah (known_hosts baris {line}). Ini wajar setelah reinstall OS server; jika tidak, hal ini dapat menandakan serangan man-in-the-middle.\n\nKey baru ({algorithm}):\n{fingerprint}"
+        ),
     }
 }
 

@@ -20,6 +20,7 @@ pub struct TrustPrompt {
     pub host: String,
     pub fingerprint: String,
     pub algorithm: String,
+    pub changed_line: Option<usize>,
     pub answer: oneshot::Sender<bool>,
 }
 
@@ -49,6 +50,7 @@ pub enum Event {
     DockerDb(String, Result<crate::docker_db::Reply, String>),
     Live(crate::live::Kind, Result<crate::live::Report, String>),
     Stalwart(Result<crate::live::Report, String>),
+    Caddy(Result<crate::caddy::Reply, String>),
     /// The SSH tunnel's local port once listening, `None` once closed.
     Tunnel(Result<Option<u16>, String>),
     End(Result<(), String>),
@@ -73,6 +75,7 @@ pub enum Command {
     DockerDb(crate::docker_db::Request),
     Live(crate::live::Request),
     Stalwart(crate::stalwart::Request),
+    Caddy(crate::caddy::Request),
     /// Listens on a random `127.0.0.1` port here and forwards each
     /// connection to `host:port` as seen from the server (`direct-tcpip`).
     TunnelOpen { host: String, port: u16 },
@@ -86,7 +89,7 @@ struct Events {
 
 impl Events {
     async fn send(&self, event: Event) -> Result<()> {
-        self.sender.send(event).await.map_err(|_| anyhow::anyhow!("Sesi ditutup"))?;
+        self.sender.send(event).await.map_err(|_| anyhow::anyhow!("{}", crate::i18n::tr("Session closed", "Sesi ditutup")))?;
         Ok(())
     }
 
@@ -134,7 +137,7 @@ pub fn start(host: Host, credentials: Credentials, size: (u16, u16)) -> Result<C
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(runtime) => runtime,
             Err(error) => {
-                let _ = output.sender.try_send(Event::End(Err(format!("Runtime SSH gagal: {error}"))));
+                let _ = output.sender.try_send(Event::End(Err(format!("{}: {error}", crate::i18n::tr("SSH runtime failed", "Runtime SSH gagal")))));
                 return;
             }
         };
@@ -147,7 +150,7 @@ pub fn start(host: Host, credentials: Credentials, size: (u16, u16)) -> Result<C
         });
         // Dropping this session's runtime cancels russh tasks and closes the socket.
         runtime.shutdown_timeout(Duration::from_millis(500));
-    }).context("Tidak dapat memulai worker SSH")?;
+    }).context(crate::i18n::tr("Unable to start SSH worker", "Tidak dapat memulai worker SSH"))?;
     Ok(Connection { events: Some(events), input, size, stop: Some(stop) })
 }
 
@@ -162,33 +165,82 @@ impl client::Handler for Handler {
     type Error = anyhow::Error;
 
     async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
+        use crate::i18n::tr;
         let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
-            bail!("Sertifikat host SSH belum didukung. Gunakan host key biasa.");
+            bail!("{}", tr("SSH host certificates are not supported yet. Use a standard host key.", "Sertifikat host SSH belum didukung. Gunakan host key biasa."));
         };
-        if keys::check_known_hosts_path(&self.host, self.port, key, &self.known_hosts)
-            .context("Host key berubah atau berkas known_hosts tidak dapat dibaca. Verifikasi identitas server sebelum memperbarui catatan host")? {
-            return Ok(true);
-        }
+        let changed_line = match keys::check_known_hosts_path(&self.host, self.port, key, &self.known_hosts) {
+            Ok(true) => return Ok(true),
+            Ok(false) => None,
+            Err(keys::Error::KeyChanged { line }) => Some(line),
+            Err(err) => {
+                return Err(err).context(tr(
+                    "known_hosts could not be read. Verify the server identity before updating host records",
+                    "Berkas known_hosts tidak dapat dibaca. Verifikasi identitas server sebelum memperbarui catatan host",
+                ));
+            }
+        };
         let (answer, response) = oneshot::channel();
         self.events.send(Event::Trust(TrustPrompt {
             host: format!("{}:{}", self.host, self.port),
             fingerprint: key.fingerprint(keys::HashAlg::Sha256).to_string(),
-            algorithm: key.algorithm().to_string(), answer,
+            algorithm: key.algorithm().to_string(),
+            changed_line,
+            answer,
         })).await?;
-        if !response.await.unwrap_or(false) { bail!("Identitas server tidak disetujui"); }
+        if !response.await.unwrap_or(false) { bail!("{}", tr("Server identity was not approved", "Identitas server tidak disetujui")); }
+        if let Some(line) = changed_line {
+            remove_known_host_entries(&self.known_hosts, &self.host, self.port, line)
+                .context(tr("Unable to update old host key", "Tidak dapat memperbarui host key lama"))?;
+        }
         keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts)
-            .context("Tidak dapat menyimpan host key")?;
+            .context(tr("Unable to save host key", "Tidak dapat menyimpan host key"))?;
         Ok(true)
     }
 }
 
-fn known_hosts_path() -> Result<PathBuf> {
+fn remove_known_host_entries(path: &std::path::Path, host: &str, port: u16, changed_line: usize) -> Result<()> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let target = if port == 22 {
+        host.to_owned()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    let kept: Vec<&str> = content
+        .lines()
+        .enumerate()
+        .filter(|(idx, line)| {
+            if idx + 1 == changed_line {
+                return false;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return true;
+            }
+            let first_field = trimmed.split_whitespace().next().unwrap_or("");
+            !first_field.split(',').any(|entry| entry.eq_ignore_ascii_case(&target))
+        })
+        .map(|(_, line)| line)
+        .collect();
+    let mut updated = kept.join("\n");
+    if !updated.is_empty() {
+        updated.push('\n');
+    }
+    std::fs::write(path, updated)?;
+    Ok(())
+}
+
+pub(crate) fn known_hosts_path() -> Result<PathBuf> {
     #[cfg(windows)]
     let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
     let root = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-    let base = root.context("Direktori data pengguna tidak tersedia")?;
+    let base = root.context(crate::i18n::tr("User data directory is unavailable", "Direktori data pengguna tidak tersedia"))?;
     let new_path = base.join("awan-host-manager").join("known_hosts");
     if !new_path.exists() {
         let legacy_path = base.join("awan-host-remote").join("known_hosts");
@@ -207,25 +259,26 @@ async fn run(
     mut size: watch::Receiver<(u16, u16)>, events: Events,
 ) -> Result<()> {
     use tokio::time::timeout;
+    use crate::i18n::tr;
     if credentials.use_saved {
-        events.send(Event::Status("Membaca login tersimpan...")).await?;
+        events.send(Event::Status(tr("Reading saved login...", "Membaca login tersimpan..."))).await?;
         let saved = crate::host_store::read(&host.address)?;
         if saved.host.user != host.user || saved.host.port != host.port || saved.host.key_auth != host.key_auth {
-            bail!("Profil tersimpan sudah berubah. Buka ulang aplikasi untuk memuat daftar terbaru atau gunakan login manual.");
+            bail!("{}", tr("Saved profile has changed. Reopen the app to refresh the list or use manual login.", "Profil tersimpan sudah berubah. Buka ulang aplikasi untuk memuat daftar terbaru atau gunakan login manual."));
         }
         credentials.secret = saved.secret;
         credentials.key_path = saved.key_path;
     }
-    events.send(Event::Status("Menghubungkan ke server...")).await?;
+    events.send(Event::Status(tr("Connecting to server...", "Menghubungkan ke server..."))).await?;
     let known_hosts = known_hosts_path()?;
     // Do not treat access-denied or malformed storage as an unknown host.
     match std::fs::read_to_string(&known_hosts) {
         Ok(_) => {},
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-        Err(error) => return Err(error).context("Tidak dapat membaca known_hosts"),
+        Err(error) => return Err(error).context(tr("Unable to read known_hosts", "Tidak dapat membaca known_hosts")),
     }
     let socket = timeout(Duration::from_secs(15), tokio::net::TcpStream::connect((host.address.as_str(), host.port)))
-        .await.context("Koneksi TCP melewati batas 15 detik")?.context("Server tidak dapat dihubungi")?;
+        .await.context(tr("TCP connection timed out after 15 seconds", "Koneksi TCP melewati batas 15 detik"))?.context(tr("Server is unreachable", "Server tidak dapat dihubungi"))?;
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(15)), keepalive_max: 3,
         window_size: 256 * 1024, maximum_packet_size: 32768, channel_buffer_size: 32,
@@ -233,8 +286,8 @@ async fn run(
     });
     let handler = Handler { host: host.address.clone(), port: host.port, events: events.clone(), known_hosts };
     let mut session = timeout(Duration::from_secs(120), client::connect_stream(config, socket, handler))
-        .await.context("Negosiasi SSH/verifikasi host melewati batas 120 detik")??;
-    events.send(Event::Status("Mengautentikasi...")).await?;
+        .await.context(tr("SSH handshake/host verification timed out after 120 seconds", "Negosiasi SSH/verifikasi host melewati batas 120 detik"))??;
+    events.send(Event::Status(tr("Authenticating...", "Mengautentikasi..."))).await?;
     let authentication = async {
         if host.key_auth {
             let key_path = credentials.key_path.clone();
@@ -242,8 +295,8 @@ async fn run(
             let key = tokio::task::spawn_blocking(move || {
                 let passphrase = (!passphrase.is_empty()).then_some(passphrase.as_str());
                 keys::load_secret_key(&key_path, passphrase)
-            }).await.context("Worker private key gagal")?
-                .context("Private key tidak dapat dibaca; periksa path, format, dan passphrase")?;
+            }).await.context(tr("Private key worker failed", "Worker private key gagal"))?
+                .context(tr("Unable to read private key; check path, format, and passphrase", "Private key tidak dapat dibaca; periksa path, format, dan passphrase"))?;
             let hash = session.best_supported_rsa_hash().await?.flatten();
             session.authenticate_publickey(&host.user, keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash))
                 .await.map_err(anyhow::Error::from)
@@ -251,14 +304,14 @@ async fn run(
             session.authenticate_password(&host.user, credentials.secret.as_str()).await.map_err(anyhow::Error::from)
         }
     };
-    let authenticated = timeout(Duration::from_secs(30), authentication).await.context("Autentikasi timeout")??;
-    if !authenticated.success() { bail!("Autentikasi ditolak. Periksa username, password, atau private key. MFA/keyboard-interactive belum didukung."); }
-    let mut channel = timeout(Duration::from_secs(10), session.channel_open_session()).await.context("Membuka sesi timeout")??;
+    let authenticated = timeout(Duration::from_secs(30), authentication).await.context(tr("Authentication timed out", "Autentikasi timeout"))??;
+    if !authenticated.success() { bail!("{}", tr("Authentication rejected. Check username, password, or private key. MFA/keyboard-interactive is not supported yet.", "Autentikasi ditolak. Periksa username, password, atau private key. MFA/keyboard-interactive belum didukung.")); }
+    let mut channel = timeout(Duration::from_secs(10), session.channel_open_session()).await.context(tr("Opening session timed out", "Membuka sesi timeout"))??;
     let (rows, cols) = *size.borrow_and_update();
     channel.request_pty(true, "xterm-256color", cols.into(), rows.into(), 0, 0, &[]).await?;
-    timeout(Duration::from_secs(10), wait_success(&mut channel, &events, false)).await.context("Permintaan PTY timeout")??;
+    timeout(Duration::from_secs(10), wait_success(&mut channel, &events, false)).await.context(tr("PTY request timed out", "Permintaan PTY timeout"))??;
     channel.request_shell(true).await?;
-    timeout(Duration::from_secs(10), wait_success(&mut channel, &events, false)).await.context("Permintaan shell timeout")??;
+    timeout(Duration::from_secs(10), wait_success(&mut channel, &events, false)).await.context(tr("Shell request timed out", "Permintaan shell timeout"))??;
     if credentials.remember && !credentials.use_saved {
         let result = crate::host_store::save(&host, &credentials.key_path, credentials.secret.as_str())
             .map(|()| host.address.clone()).map_err(|error| format!("{error:#}"));
@@ -277,6 +330,7 @@ async fn run(
     let mut docker_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut live_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut stalwart_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut caddy_task: Option<tokio::task::JoinHandle<()>> = None;
     // One local listener at a time; its connections end with it or with
     // the session, since their channels belong to this connection.
     let mut tunnel: Option<(tokio::net::TcpListener, String, u16)> = None;
@@ -364,7 +418,7 @@ async fn run(
                     tunnel = None;
                     let result = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.and_then(|listener| Ok((listener.local_addr()?.port(), listener))) {
                         Ok((local, listener)) => { tunnel = Some((listener, host, port)); Ok(Some(local)) }
-                        Err(error) => Err(format!("Gagal membuka port lokal untuk tunnel: {error}")),
+                        Err(error) => Err(format!("{}: {error}", tr("Failed to open local tunnel port", "Gagal membuka port lokal untuk tunnel"))),
                     };
                     events.send(Event::Tunnel(result)).await?;
                 },
@@ -380,17 +434,35 @@ async fn run(
                             stalwart_task = Some(tokio::spawn(async move {
                                 let result = match timeout(Duration::from_secs(90), crate::stalwart::check(&mut channel, request)).await {
                                     Ok(result) => result.map_err(|error| format!("{error:#}")),
-                                    Err(_) => Err("Pemeriksaan Stalwart melewati batas 90 detik.".into()),
+                                    Err(_) => Err(tr("Stalwart check exceeded 90 seconds.", "Pemeriksaan Stalwart melewati batas 90 detik.").into()),
                                 };
                                 let _ = timeout(Duration::from_secs(2), channel.close()).await;
                                 let _ = stalwart_events.send(Event::Stalwart(result)).await;
                             }));
                         }
-                        Ok(Err(error)) => events.send(Event::Stalwart(Err(format!("Gagal membuka channel pemeriksaan: {error}")))).await?,
-                        Err(_) => events.send(Event::Stalwart(Err("Membuka channel pemeriksaan timeout.".into()))).await?,
+                        Ok(Err(error)) => events.send(Event::Stalwart(Err(format!("{}: {error}", tr("Failed to open check channel", "Gagal membuka channel pemeriksaan"))))).await?,
+                        Err(_) => events.send(Event::Stalwart(Err(tr("Opening check channel timed out.", "Membuka channel pemeriksaan timeout.").into()))).await?,
                     }
                 },
-                Some(Command::Stalwart(_)) => events.send(Event::Stalwart(Err("Pemeriksaan sebelumnya belum selesai.".into()))).await?,
+                Some(Command::Stalwart(_)) => events.send(Event::Stalwart(Err(tr("Previous check has not finished yet.", "Pemeriksaan sebelumnya belum selesai.").into()))).await?,
+                Some(Command::Caddy(request)) if caddy_task.as_ref().is_none_or(|task| task.is_finished()) => {
+                    match timeout(Duration::from_secs(10), session.channel_open_session()).await {
+                        Ok(Ok(mut channel)) => {
+                            let caddy_events = events.clone();
+                            caddy_task = Some(tokio::spawn(async move {
+                                let result = match timeout(Duration::from_secs(45), crate::caddy::execute(&mut channel, request)).await {
+                                    Ok(result) => result.map_err(|error| format!("{error:#}")),
+                                    Err(_) => Err(tr("Caddy operation exceeded 45 seconds.", "Operasi Caddy melewati batas 45 detik.").into()),
+                                };
+                                let _ = timeout(Duration::from_secs(2), channel.close()).await;
+                                let _ = caddy_events.send(Event::Caddy(result)).await;
+                            }));
+                        }
+                        Ok(Err(error)) => events.send(Event::Caddy(Err(format!("{}: {error}", tr("Failed to open Caddy channel", "Gagal membuka channel Caddy"))))).await?,
+                        Err(_) => events.send(Event::Caddy(Err(tr("Opening Caddy channel timed out.", "Membuka channel Caddy timeout.").into()))).await?,
+                    }
+                },
+                Some(Command::Caddy(_)) => events.send(Event::Caddy(Err(tr("Previous Caddy operation has not finished yet.", "Operasi Caddy sebelumnya belum selesai.").into()))).await?,
                 Some(Command::DockerStats) if docker_stats_task.as_ref().is_none_or(|task| task.is_finished()) => {
                     match timeout(Duration::from_secs(10), session.channel_open_session()).await {
                         Ok(Ok(mut channel)) => {
@@ -398,14 +470,14 @@ async fn run(
                             docker_stats_task = Some(tokio::spawn(async move {
                                 let result = match timeout(Duration::from_secs(25), crate::docker::stats(&mut channel)).await {
                                     Ok(result) => result.map_err(|error| format!("{error:#}")),
-                                    Err(_) => Err("Membaca statistik container melewati batas 25 detik.".into()),
+                                    Err(_) => Err(tr("Reading container stats exceeded 25 seconds.", "Membaca statistik container melewati batas 25 detik.").into()),
                                 };
                                 let _ = timeout(Duration::from_secs(2), channel.close()).await;
                                 let _ = stats_events.send(Event::DockerStats(result)).await;
                             }));
                         }
-                        Ok(Err(error)) => events.send(Event::DockerStats(Err(format!("Gagal membuka channel Docker: {error}")))).await?,
-                        Err(_) => events.send(Event::DockerStats(Err("Membuka channel Docker timeout.".into()))).await?,
+                        Ok(Err(error)) => events.send(Event::DockerStats(Err(format!("{}: {error}", tr("Failed to open Docker channel", "Gagal membuka channel Docker"))))).await?,
+                        Err(_) => events.send(Event::DockerStats(Err(tr("Opening Docker channel timed out.", "Membuka channel Docker timeout.").into()))).await?,
                     }
                 },
                 // A sample is already being taken; its result answers this request too.
@@ -418,17 +490,17 @@ async fn run(
                             docker_db_task = Some(tokio::spawn(async move {
                                 let result = match timeout(Duration::from_secs(45), crate::docker_db::execute(&mut channel, request)).await {
                                     Ok(result) => result.map_err(|error| format!("{error:#}")),
-                                    Err(_) => Err("Query database melewati batas 45 detik.".into()),
+                                    Err(_) => Err(tr("Database query exceeded 45 seconds.", "Query database melewati batas 45 detik.").into()),
                                 };
                                 let _ = timeout(Duration::from_secs(2), channel.close()).await;
                                 let _ = db_events.send(Event::DockerDb(container, result)).await;
                             }));
                         }
-                        Ok(Err(error)) => events.send(Event::DockerDb(container, Err(format!("Gagal membuka channel database: {error}")))).await?,
-                        Err(_) => events.send(Event::DockerDb(container, Err("Membuka channel database timeout.".into()))).await?,
+                        Ok(Err(error)) => events.send(Event::DockerDb(container, Err(format!("{}: {error}", tr("Failed to open database channel", "Gagal membuka channel database"))))).await?,
+                        Err(_) => events.send(Event::DockerDb(container, Err(tr("Opening database channel timed out.", "Membuka channel database timeout.").into()))).await?,
                     }
                 },
-                Some(Command::DockerDb(request)) => events.send(Event::DockerDb(request.target.container, Err("Query sebelumnya belum selesai.".into()))).await?,
+                Some(Command::DockerDb(request)) => events.send(Event::DockerDb(request.target.container, Err(tr("Previous query has not finished yet.", "Query sebelumnya belum selesai.").into()))).await?,
                 Some(Command::DockerList) if docker_list_task.as_ref().is_none_or(|task| task.is_finished()) => {
                     match timeout(Duration::from_secs(10), session.channel_open_session()).await {
                         Ok(Ok(mut channel)) => {
@@ -436,17 +508,17 @@ async fn run(
                             docker_list_task = Some(tokio::spawn(async move {
                                 let result = match timeout(Duration::from_secs(30), crate::docker::list(&mut channel)).await {
                                     Ok(result) => result.map_err(|error| format!("{error:#}")),
-                                    Err(_) => Err("Membaca daftar container melewati batas 30 detik.".into()),
+                                    Err(_) => Err(tr("Reading container list exceeded 30 seconds.", "Membaca daftar container melewati batas 30 detik.").into()),
                                 };
                                 let _ = timeout(Duration::from_secs(2), channel.close()).await;
                                 let _ = list_events.send(Event::DockerList(result)).await;
                             }));
                         }
-                        Ok(Err(error)) => events.send(Event::DockerList(Err(format!("Gagal membuka channel Docker: {error}")))).await?,
-                        Err(_) => events.send(Event::DockerList(Err("Membuka channel Docker timeout.".into()))).await?,
+                        Ok(Err(error)) => events.send(Event::DockerList(Err(format!("{}: {error}", tr("Failed to open Docker channel", "Gagal membuka channel Docker"))))).await?,
+                        Err(_) => events.send(Event::DockerList(Err(tr("Opening Docker channel timed out.", "Membuka channel Docker timeout.").into()))).await?,
                     }
                 },
-                Some(Command::DockerList) => events.send(Event::DockerList(Err("Daftar container masih dimuat.".into()))).await?,
+                Some(Command::DockerList) => events.send(Event::DockerList(Err(tr("Container list is still loading.", "Daftar container masih dimuat.").into()))).await?,
                 Some(Command::DockerResources) if docker_resources_task.as_ref().is_none_or(|task| task.is_finished()) => {
                     match timeout(Duration::from_secs(10), session.channel_open_session()).await {
                         Ok(Ok(mut channel)) => {
@@ -454,17 +526,17 @@ async fn run(
                             docker_resources_task = Some(tokio::spawn(async move {
                                 let result = match timeout(Duration::from_secs(45), crate::docker::resources(&mut channel)).await {
                                     Ok(result) => result.map_err(|error| format!("{error:#}")),
-                                    Err(_) => Err("Membaca image dan volume melewati batas 45 detik.".into()),
+                                    Err(_) => Err(tr("Reading images and volumes exceeded 45 seconds.", "Membaca image dan volume melewati batas 45 detik.").into()),
                                 };
                                 let _ = timeout(Duration::from_secs(2), channel.close()).await;
                                 let _ = resource_events.send(Event::DockerResources(result)).await;
                             }));
                         }
-                        Ok(Err(error)) => events.send(Event::DockerResources(Err(format!("Gagal membuka channel Docker: {error}")))).await?,
-                        Err(_) => events.send(Event::DockerResources(Err("Membuka channel Docker timeout.".into()))).await?,
+                        Ok(Err(error)) => events.send(Event::DockerResources(Err(format!("{}: {error}", tr("Failed to open Docker channel", "Gagal membuka channel Docker"))))).await?,
+                        Err(_) => events.send(Event::DockerResources(Err(tr("Opening Docker channel timed out.", "Membuka channel Docker timeout.").into()))).await?,
                     }
                 },
-                Some(Command::DockerResources) => events.send(Event::DockerResources(Err("Daftar image dan volume masih dimuat.".into()))).await?,
+                Some(Command::DockerResources) => events.send(Event::DockerResources(Err(tr("Images and volumes list is still loading.", "Daftar image dan volume masih dimuat.").into()))).await?,
                 Some(Command::DockerRun(action)) if docker_run_task.as_ref().is_none_or(|task| task.is_finished()) => {
                     match action.command() {
                         Err(error) => events.send(Event::DockerEnd(Err(format!("{error:#}")))).await?,
@@ -474,12 +546,12 @@ async fn run(
                                 docker_cancel = Some(cancel);
                                 docker_run_task = Some(tokio::spawn(run_docker(channel, command, cancelled, events.clone())));
                             }
-                            Ok(Err(error)) => events.send(Event::DockerEnd(Err(format!("Gagal membuka channel Docker: {error}")))).await?,
-                            Err(_) => events.send(Event::DockerEnd(Err("Membuka channel Docker timeout.".into()))).await?,
+                            Ok(Err(error)) => events.send(Event::DockerEnd(Err(format!("{}: {error}", tr("Failed to open Docker channel", "Gagal membuka channel Docker"))))).await?,
+                            Err(_) => events.send(Event::DockerEnd(Err(tr("Opening Docker channel timed out.", "Membuka channel Docker timeout.").into()))).await?,
                         },
                     }
                 },
-                Some(Command::DockerRun(_)) => events.send(Event::DockerEnd(Err("Hentikan atau tunggu aksi Docker yang sedang berjalan.".into()))).await?,
+                Some(Command::DockerRun(_)) => events.send(Event::DockerEnd(Err(tr("Stop or wait for the running Docker action.", "Hentikan atau tunggu aksi Docker yang sedang berjalan.").into()))).await?,
                 Some(Command::DockerDownload { action, local }) if docker_run_task.as_ref().is_none_or(|task| task.is_finished()) => {
                     match action.command() {
                         Err(error) => events.send(Event::DockerEnd(Err(format!("{error:#}")))).await?,
@@ -489,12 +561,12 @@ async fn run(
                                 docker_cancel = Some(cancel);
                                 docker_run_task = Some(tokio::spawn(download_docker(channel, command, local, cancelled, events.clone())));
                             }
-                            Ok(Err(error)) => events.send(Event::DockerEnd(Err(format!("Gagal membuka channel Docker: {error}")))).await?,
-                            Err(_) => events.send(Event::DockerEnd(Err("Membuka channel Docker timeout.".into()))).await?,
+                            Ok(Err(error)) => events.send(Event::DockerEnd(Err(format!("{}: {error}", tr("Failed to open Docker channel", "Gagal membuka channel Docker"))))).await?,
+                            Err(_) => events.send(Event::DockerEnd(Err(tr("Opening Docker channel timed out.", "Membuka channel Docker timeout.").into()))).await?,
                         },
                     }
                 },
-                Some(Command::DockerDownload { .. }) => events.send(Event::DockerEnd(Err("Hentikan atau tunggu aksi Docker yang sedang berjalan.".into()))).await?,
+                Some(Command::DockerDownload { .. }) => events.send(Event::DockerEnd(Err(tr("Stop or wait for the running Docker action.", "Hentikan atau tunggu aksi Docker yang sedang berjalan.").into()))).await?,
                 Some(Command::DockerCancel) => {
                     if let Some(cancel) = docker_cancel.take() { let _ = cancel.send(()); }
                 },
@@ -506,17 +578,17 @@ async fn run(
                             live_task = Some(tokio::spawn(async move {
                                 let result = match timeout(Duration::from_secs(55), crate::live::execute(&mut channel, request)).await {
                                     Ok(result) => result.map_err(|error| format!("{error:#}")),
-                                    Err(_) => Err("Pembacaan server melewati batas 55 detik.".into()),
+                                    Err(_) => Err(tr("Server read exceeded 55 seconds.", "Pembacaan server melewati batas 55 detik.").into()),
                                 };
                                 let _ = timeout(Duration::from_secs(2), channel.close()).await;
                                 let _ = live_events.send(Event::Live(kind, result)).await;
                             }));
                         }
-                        Ok(Err(error)) => events.send(Event::Live(kind, Err(format!("Gagal membuka channel pembacaan: {error}")))).await?,
-                        Err(_) => events.send(Event::Live(kind, Err("Membuka channel pembacaan timeout.".into()))).await?,
+                        Ok(Err(error)) => events.send(Event::Live(kind, Err(format!("{}: {error}", tr("Failed to open read channel", "Gagal membuka channel pembacaan"))))).await?,
+                        Err(_) => events.send(Event::Live(kind, Err(tr("Opening read channel timed out.", "Membuka channel pembacaan timeout.").into()))).await?,
                     }
                 },
-                Some(Command::Live(request)) => events.send(Event::Live(request.kind, Err("Pembacaan sebelumnya belum selesai; muat ulang.".into()))).await?,
+                Some(Command::Live(request)) => events.send(Event::Live(request.kind, Err(tr("Previous read has not finished yet; reload.", "Pembacaan sebelumnya belum selesai; muat ulang.").into()))).await?,
                 Some(Command::File(request)) if file_task.as_ref().is_none_or(|task| task.is_finished()) => {
                     match timeout(Duration::from_secs(10), session.channel_open_session()).await {
                         Ok(Ok(mut channel)) => {
@@ -524,17 +596,17 @@ async fn run(
                             file_task = Some(tokio::spawn(async move {
                                 let result = match timeout(Duration::from_secs(45), crate::remote_file::execute(&mut channel, request)).await {
                                     Ok(result) => result.map_err(|error| format!("{error:#}")),
-                                    Err(_) => Err("Operasi file melewati batas 45 detik. Jika menyimpan, hasil belum pasti; periksa file di server sebelum mengulang.".into()),
+                                    Err(_) => Err(tr("File operation exceeded 45 seconds. If saving, the outcome is uncertain; check the file on the server before retrying.", "Operasi file melewati batas 45 detik. Jika menyimpan, hasil belum pasti; periksa file di server sebelum mengulang.").into()),
                                 };
                                 let _ = timeout(Duration::from_secs(2), channel.close()).await;
                                 let _ = file_events.send(Event::File(result)).await;
                             }));
                         }
-                        Ok(Err(error)) => events.send(Event::File(Err(format!("Gagal membuka channel file: {error}")))).await?,
-                        Err(_) => events.send(Event::File(Err("Membuka channel file timeout.".into()))).await?,
+                        Ok(Err(error)) => events.send(Event::File(Err(format!("{}: {error}", tr("Failed to open file channel", "Gagal membuka channel file"))))).await?,
+                        Err(_) => events.send(Event::File(Err(tr("Opening file channel timed out.", "Membuka channel file timeout.").into()))).await?,
                     }
                 },
-                Some(Command::File(_)) => events.send(Event::File(Err("Tunggu operasi file sebelumnya selesai.".into()))).await?,
+                Some(Command::File(_)) => events.send(Event::File(Err(tr("Wait for the previous file operation to finish.", "Tunggu operasi file sebelumnya selesai.").into()))).await?,
                 Some(Command::Fs(request)) if fs_task.as_ref().is_none_or(|task| task.is_finished()) => {
                     match timeout(Duration::from_secs(10), session.channel_open_session()).await {
                         Ok(Ok(mut channel)) => {
@@ -542,17 +614,17 @@ async fn run(
                             fs_task = Some(tokio::spawn(async move {
                                 let result = match timeout(Duration::from_secs(60), crate::remote_fs::execute(&mut channel, request)).await {
                                     Ok(result) => result.map_err(|error| format!("{error:#}")),
-                                    Err(_) => Err("Operasi file melewati batas 60 detik. Hasil belum pasti; periksa server sebelum mengulang.".into()),
+                                    Err(_) => Err(tr("File operation exceeded 60 seconds. The outcome is uncertain; check the server before retrying.", "Operasi file melewati batas 60 detik. Hasil belum pasti; periksa server sebelum mengulang.").into()),
                                 };
                                 let _ = timeout(Duration::from_secs(2), channel.close()).await;
                                 let _ = fs_events.send(Event::Fs(result)).await;
                             }));
                         }
-                        Ok(Err(error)) => events.send(Event::Fs(Err(format!("Gagal membuka channel file: {error}")))).await?,
-                        Err(_) => events.send(Event::Fs(Err("Membuka channel file timeout.".into()))).await?,
+                        Ok(Err(error)) => events.send(Event::Fs(Err(format!("{}: {error}", tr("Failed to open file channel", "Gagal membuka channel file"))))).await?,
+                        Err(_) => events.send(Event::Fs(Err(tr("Opening file channel timed out.", "Membuka channel file timeout.").into()))).await?,
                     }
                 },
-                Some(Command::Fs(_)) => events.send(Event::Fs(Err("Tunggu operasi file sebelumnya selesai.".into()))).await?,
+                Some(Command::Fs(_)) => events.send(Event::Fs(Err(tr("Wait for the previous file operation to finish.", "Tunggu operasi file sebelumnya selesai.").into()))).await?,
                 Some(Command::Git(request)) if git_task.as_ref().is_none_or(|task| task.is_finished()) => {
                     match timeout(Duration::from_secs(10), session.channel_open_session()).await {
                         Ok(Ok(mut channel)) => {
@@ -560,17 +632,17 @@ async fn run(
                             git_task = Some(tokio::spawn(async move {
                                 let result = match timeout(Duration::from_secs(40), crate::git_auth::execute(&mut channel, request)).await {
                                     Ok(result) => result.map_err(|error| format!("{error:#}")),
-                                    Err(_) => Err("Pemeriksaan login Git melewati batas 40 detik.".into()),
+                                    Err(_) => Err(tr("Git login check exceeded 40 seconds.", "Pemeriksaan login Git melewati batas 40 detik.").into()),
                                 };
                                 let _ = timeout(Duration::from_secs(2), channel.close()).await;
                                 let _ = git_events.send(Event::Git(result)).await;
                             }));
                         }
-                        Ok(Err(error)) => events.send(Event::Git(Err(format!("Gagal membuka channel login Git: {error}")))).await?,
-                        Err(_) => events.send(Event::Git(Err("Membuka channel login Git timeout.".into()))).await?,
+                        Ok(Err(error)) => events.send(Event::Git(Err(format!("{}: {error}", tr("Failed to open Git login channel", "Gagal membuka channel login Git"))))).await?,
+                        Err(_) => events.send(Event::Git(Err(tr("Opening Git login channel timed out.", "Membuka channel login Git timeout.").into()))).await?,
                     }
                 },
-                Some(Command::Git(_)) => events.send(Event::Git(Err("Tunggu pemeriksaan login Git sebelumnya selesai.".into()))).await?,
+                Some(Command::Git(_)) => events.send(Event::Git(Err(tr("Wait for the previous Git login check to finish.", "Tunggu pemeriksaan login Git sebelumnya selesai.").into()))).await?,
                 Some(Command::DockerCheck) if docker_task.as_ref().is_none_or(|task| task.is_finished()) => {
                     match timeout(Duration::from_secs(10), session.channel_open_session()).await {
                         Ok(Ok(mut channel)) => {
@@ -578,25 +650,25 @@ async fn run(
                             docker_task = Some(tokio::spawn(async move {
                                 let result = match timeout(Duration::from_secs(20), crate::docker_access::check(&mut channel)).await {
                                     Ok(result) => result.map_err(|error| format!("{error:#}")),
-                                    Err(_) => Err("Pemeriksaan Docker melewati batas 20 detik.".into()),
+                                    Err(_) => Err(tr("Docker check exceeded 20 seconds.", "Pemeriksaan Docker melewati batas 20 detik.").into()),
                                 };
                                 let _ = timeout(Duration::from_secs(2), channel.close()).await;
                                 let _ = docker_events.send(Event::Docker(result)).await;
                             }));
                         }
-                        Ok(Err(error)) => events.send(Event::Docker(Err(format!("Gagal membuka channel pemeriksaan Docker: {error}")))).await?,
-                        Err(_) => events.send(Event::Docker(Err("Membuka channel pemeriksaan Docker timeout.".into()))).await?,
+                        Ok(Err(error)) => events.send(Event::Docker(Err(format!("{}: {error}", tr("Failed to open Docker check channel", "Gagal membuka channel pemeriksaan Docker"))))).await?,
+                        Err(_) => events.send(Event::Docker(Err(tr("Opening Docker check channel timed out.", "Membuka channel pemeriksaan Docker timeout.").into()))).await?,
                     }
                 },
-                Some(Command::DockerCheck) => events.send(Event::Docker(Err("Tunggu pemeriksaan Docker sebelumnya selesai.".into()))).await?,
+                Some(Command::DockerCheck) => events.send(Event::Docker(Err(tr("Wait for the previous Docker check to finish.", "Tunggu pemeriksaan Docker sebelumnya selesai.").into()))).await?,
                 Some(Command::Input { update: false, bytes }) => {
                     if !shell_closed {
-                        timeout(Duration::from_secs(15), writer.data(&bytes[..])).await.context("Pengiriman input timeout")??;
+                        timeout(Duration::from_secs(15), writer.data(&bytes[..])).await.context(tr("Sending input timed out", "Pengiriman input timeout"))??;
                     }
                 },
                 Some(Command::Input { update: true, bytes }) => {
                     if let Some(task) = &update {
-                        timeout(Duration::from_secs(15), task.writer.data(&bytes[..])).await.context("Input operasi timeout")??;
+                        timeout(Duration::from_secs(15), task.writer.data(&bytes[..])).await.context(tr("Operation input timed out", "Input operasi timeout"))??;
                     }
                 },
                 Some(Command::Maintain(action)) if update.is_none() && inspection.as_ref().is_none_or(|task| task.is_finished()) => {
@@ -607,7 +679,7 @@ async fn run(
                     }
                 },
                 Some(Command::Maintain(_)) => {
-                    events.send(Event::UpdateEnd(Err("Tunggu pemeriksaan atau operasi paket yang masih berjalan.".into()))).await?;
+                    events.send(Event::UpdateEnd(Err(tr("Wait for the running package inspection or operation to finish.", "Tunggu pemeriksaan atau operasi paket yang masih berjalan.").into()))).await?;
                 },
                 Some(Command::InspectPackages) if update.is_none() && inspection.as_ref().is_none_or(|task| task.is_finished()) => {
                     match start_inspection(&session, events.clone()).await {
@@ -616,7 +688,7 @@ async fn run(
                     }
                 },
                 Some(Command::InspectPackages) => {
-                    events.send(Event::Inventory(Err("Tunggu operasi paket yang sedang berlangsung sebelum memuat ulang.".into()))).await?;
+                    events.send(Event::Inventory(Err(tr("Wait for the running package operation before reloading.", "Tunggu operasi paket yang sedang berlangsung sebelum memuat ulang.").into()))).await?;
                 },
                 None => break,
             },
@@ -624,10 +696,10 @@ async fn run(
                 if changed.is_err() { break; }
                 let (rows, cols) = *size.borrow_and_update();
                 if !shell_closed {
-                    timeout(Duration::from_secs(10), writer.window_change(cols.into(), rows.into(), 0, 0)).await.context("Resize PTY timeout")??;
+                    timeout(Duration::from_secs(10), writer.window_change(cols.into(), rows.into(), 0, 0)).await.context(tr("PTY resize timed out", "Resize PTY timeout"))??;
                 }
                 if let Some(task) = &update {
-                    timeout(Duration::from_secs(10), task.writer.window_change(cols.into(), rows.into(), 0, 0)).await.context("Resize terminal operasi timeout")??;
+                    timeout(Duration::from_secs(10), task.writer.window_change(cols.into(), rows.into(), 0, 0)).await.context(tr("Operation terminal resize timed out", "Resize terminal operasi timeout"))??;
                 }
             },
             message = async {
@@ -645,14 +717,14 @@ async fn run(
                         if let Some(task) = update.take() {
                             let _ = timeout(Duration::from_secs(2), task.writer.close()).await;
                         }
-                        events.send(Event::UpdateEnd(Err(format!("Operasi berhenti karena sinyal {signal_name:?}. Periksa hasil di terminal.")))).await?;
+                        events.send(Event::UpdateEnd(Err(format!("{} {signal_name:?}. {}", tr("Operation stopped by signal", "Operasi berhenti karena sinyal"), tr("Check the terminal output.", "Periksa hasil di terminal."))))).await?;
                     },
                     Some(ChannelMsg::Close) | None => {
                         let code = update.take().and_then(|task| task.exit_status);
                         let result = match code {
                             Some(0) => Ok(()),
-                            Some(code) => Err(format!("Operasi gagal (exit code {code}). Periksa output terminal.")),
-                            None => Err("Sesi operasi ditutup tanpa exit code; hasil belum dapat dipastikan.".into()),
+                            Some(code) => Err(format!("{} (exit code {code}). {}", tr("Operation failed", "Operasi gagal"), tr("Check the terminal output.", "Periksa output terminal."))),
+                            None => Err(tr("Operation session closed without an exit code; the result is uncertain.", "Sesi operasi ditutup tanpa exit code; hasil belum dapat dipastikan.").into()),
                         };
                         events.send(Event::UpdateEnd(result)).await?;
                     },
@@ -663,7 +735,7 @@ async fn run(
                 Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => events.output(&data).await?,
                 Some(ChannelMsg::ExitStatus { exit_status: code }) => exit_status = Some(code),
                 Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
-                    if update.is_none() && file_task.is_none() { bail!("Shell berakhir dengan sinyal {signal_name:?}"); }
+                    if update.is_none() && file_task.is_none() { bail!("{} {signal_name:?}", tr("Shell ended with signal", "Shell berakhir dengan sinyal")); }
                     shell_closed = true;
                     exit_status = Some(1);
                 },
@@ -672,8 +744,8 @@ async fn run(
             },
         }
     }
-    let _ = timeout(Duration::from_secs(2), session.disconnect(russh::Disconnect::ByApplication, "Sesi ditutup", "en")).await;
-    if let Some(code) = exit_status.filter(|code| *code != 0) { bail!("Shell berakhir dengan exit code {code}"); }
+    let _ = timeout(Duration::from_secs(2), session.disconnect(russh::Disconnect::ByApplication, "Session closed", "en")).await;
+    if let Some(code) = exit_status.filter(|code| *code != 0) { bail!("{} {code}", tr("Shell exited with code", "Shell berakhir dengan exit code")); }
     Ok(())
 }
 
@@ -692,8 +764,9 @@ struct SystemUpdate {
 
 async fn start_update(session: &client::Handle<Handler>, size: (u16, u16), events: &Events, action: crate::packages::Maintenance) -> Result<SystemUpdate> {
     use tokio::time::timeout;
+    use crate::i18n::tr;
     let command = action.command()?;
-    let mut channel = timeout(Duration::from_secs(10), session.channel_open_session()).await.context("Membuka channel operasi timeout")??;
+    let mut channel = timeout(Duration::from_secs(10), session.channel_open_session()).await.context(tr("Opening operation channel timed out", "Membuka channel operasi timeout"))??;
     let setup = async {
         channel.request_pty(true, "xterm-256color", size.1.into(), size.0.into(), 0, 0, &[]).await?;
         wait_success(&mut channel, events, true).await?;
@@ -706,7 +779,7 @@ async fn start_update(session: &client::Handle<Handler>, size: (u16, u16), event
             let _ = timeout(Duration::from_secs(2), channel.close()).await;
             return match result {
                 Ok(Err(error)) => Err(error),
-                Err(_) => Err(anyhow::anyhow!("Pembukaan terminal operasi timeout; periksa server sebelum mencoba ulang.")),
+                Err(_) => Err(anyhow::anyhow!("{}", tr("Opening operation terminal timed out; check the server before retrying.", "Pembukaan terminal operasi timeout; periksa server sebelum mencoba ulang."))),
                 _ => unreachable!(),
             };
         }
@@ -727,14 +800,15 @@ async fn run_docker(mut channel: russh::Channel<client::Msg>, command: String, m
 
 async fn stream_docker(channel: &mut russh::Channel<client::Msg>, command: String, cancelled: &mut oneshot::Receiver<()>, events: &Events) -> Result<()> {
     use tokio::time::timeout;
-    timeout(Duration::from_secs(10), channel.exec(true, command)).await.context("Menjalankan perintah Docker timeout")??;
+    use crate::i18n::tr;
+    timeout(Duration::from_secs(10), channel.exec(true, command)).await.context(tr("Running Docker command timed out", "Menjalankan perintah Docker timeout"))??;
     let _ = channel.eof().await;
     let mut exit_status = None;
     loop {
         tokio::select! {
             _ = &mut *cancelled => {
                 let _ = timeout(Duration::from_secs(2), channel.signal(russh::Sig::TERM)).await;
-                bail!("Dihentikan.");
+                bail!("{}", tr("Stopped.", "Dihentikan."));
             },
             message = channel.wait() => match message {
                 Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
@@ -743,7 +817,7 @@ async fn stream_docker(channel: &mut russh::Channel<client::Msg>, command: Strin
                     }
                 }
                 Some(ChannelMsg::ExitStatus { exit_status: code }) => exit_status = Some(code),
-                Some(ChannelMsg::ExitSignal { signal_name, .. }) => bail!("Perintah berhenti karena sinyal {signal_name:?}."),
+                Some(ChannelMsg::ExitSignal { signal_name, .. }) => bail!("{} {signal_name:?}.", tr("Command stopped by signal", "Perintah berhenti karena sinyal")),
                 Some(ChannelMsg::Close) | None => break,
                 _ => {}
             },
@@ -751,8 +825,8 @@ async fn stream_docker(channel: &mut russh::Channel<client::Msg>, command: Strin
     }
     match exit_status {
         Some(0) => Ok(()),
-        Some(code) => bail!("Perintah gagal (exit code {code})."),
-        None => bail!("Channel ditutup tanpa exit code; hasil belum dapat dipastikan."),
+        Some(code) => bail!("{} (exit code {code}).", tr("Command failed", "Perintah gagal")),
+        None => bail!("{}", tr("Channel closed without an exit code; the result is uncertain.", "Channel ditutup tanpa exit code; hasil belum dapat dipastikan.")),
     }
 }
 
@@ -769,7 +843,7 @@ async fn download_docker(mut channel: russh::Channel<client::Msg>, command: Stri
     let result = match result {
         Ok(_) => std::fs::rename(&partial, &local).map_err(|error| {
             let _ = std::fs::remove_file(&partial);
-            format!("Backup selesai tetapi file tidak dapat disimpan sebagai {}: {error}", local.display())
+            format!("{} {}: {error}", crate::i18n::tr("Backup finished but the file could not be saved as", "Backup selesai tetapi file tidak dapat disimpan sebagai"), local.display())
         }),
         Err(error) => {
             let _ = std::fs::remove_file(&partial);
@@ -782,9 +856,10 @@ async fn download_docker(mut channel: russh::Channel<client::Msg>, command: Stri
 async fn stream_download(channel: &mut russh::Channel<client::Msg>, command: String, partial: &std::path::Path, cancelled: &mut oneshot::Receiver<()>, events: &Events) -> Result<u64> {
     use std::io::Write;
     use tokio::time::timeout;
-    let file = std::fs::File::create(partial).with_context(|| format!("Tidak dapat membuat file {}", partial.display()))?;
+    use crate::i18n::tr;
+    let file = std::fs::File::create(partial).with_context(|| format!("{} {}", tr("Unable to create file", "Tidak dapat membuat file"), partial.display()))?;
     let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
-    timeout(Duration::from_secs(10), channel.exec(true, command)).await.context("Menjalankan backup timeout")??;
+    timeout(Duration::from_secs(10), channel.exec(true, command)).await.context(tr("Starting backup timed out", "Menjalankan backup timeout"))??;
     let _ = channel.eof().await;
     let (mut bytes, mut reported) = (0u64, 0u64);
     let mut exit_status = None;
@@ -792,11 +867,11 @@ async fn stream_download(channel: &mut russh::Channel<client::Msg>, command: Str
         tokio::select! {
             _ = &mut *cancelled => {
                 let _ = timeout(Duration::from_secs(2), channel.signal(russh::Sig::TERM)).await;
-                bail!("Dihentikan; file backup sementara dihapus.");
+                bail!("{}", tr("Stopped; temporary backup file removed.", "Dihentikan; file backup sementara dihapus."));
             },
             message = channel.wait() => match message {
                 Some(ChannelMsg::Data { data }) => {
-                    writer.write_all(&data).with_context(|| format!("Gagal menulis ke {}", partial.display()))?;
+                    writer.write_all(&data).with_context(|| format!("{} {}", tr("Failed to write to", "Gagal menulis ke"), partial.display()))?;
                     bytes += data.len() as u64;
                     if bytes - reported >= 1024 * 1024 {
                         reported = bytes;
@@ -807,31 +882,32 @@ async fn stream_download(channel: &mut russh::Channel<client::Msg>, command: Str
                     for chunk in data.chunks(4096) { events.send(Event::DockerOutput(chunk.to_vec())).await?; }
                 }
                 Some(ChannelMsg::ExitStatus { exit_status: code }) => exit_status = Some(code),
-                Some(ChannelMsg::ExitSignal { signal_name, .. }) => bail!("Backup berhenti karena sinyal {signal_name:?}."),
+                Some(ChannelMsg::ExitSignal { signal_name, .. }) => bail!("{} {signal_name:?}.", tr("Backup stopped by signal", "Backup berhenti karena sinyal")),
                 Some(ChannelMsg::Close) | None => break,
                 _ => {}
             },
         }
     }
-    writer.flush().context("Gagal menyimpan file backup")?;
-    writer.into_inner().map_err(|error| anyhow::anyhow!("Gagal menyimpan file backup: {}", error.error()))?
-        .sync_all().context("Gagal menyimpan file backup ke disk")?;
+    writer.flush().context(tr("Failed to save backup file", "Gagal menyimpan file backup"))?;
+    writer.into_inner().map_err(|error| anyhow::anyhow!("{}: {}", tr("Failed to save backup file", "Gagal menyimpan file backup"), error.error()))?
+        .sync_all().context(tr("Failed to sync backup file to disk", "Gagal menyimpan file backup ke disk"))?;
     events.send(Event::DockerProgress(bytes)).await?;
     match exit_status {
         Some(0) if bytes > 0 => Ok(bytes),
-        Some(0) => bail!("Dump kosong; tidak ada yang disimpan."),
-        Some(code) => bail!("Backup gagal (exit code {code}); lihat pesan di atas."),
-        None => bail!("Channel ditutup tanpa exit code; backup dianggap gagal."),
+        Some(0) => bail!("{}", tr("Empty dump; nothing was saved.", "Dump kosong; tidak ada yang disimpan.")),
+        Some(code) => bail!("{} (exit code {code}); {}", tr("Backup failed", "Backup gagal"), tr("see messages above.", "lihat pesan di atas.")),
+        None => bail!("{}", tr("Channel closed without an exit code; backup treated as failed.", "Channel ditutup tanpa exit code; backup dianggap gagal.")),
     }
 }
 
 async fn start_inspection(session: &client::Handle<Handler>, events: Events) -> Result<tokio::task::JoinHandle<()>> {
     use tokio::time::timeout;
-    let mut channel = timeout(Duration::from_secs(10), session.channel_open_session()).await.context("Membuka pemeriksaan paket timeout")??;
+    use crate::i18n::tr;
+    let mut channel = timeout(Duration::from_secs(10), session.channel_open_session()).await.context(tr("Opening package inspection timed out", "Membuka pemeriksaan paket timeout"))??;
     Ok(tokio::spawn(async move {
         let result = match timeout(Duration::from_secs(30), read_inventory(&mut channel)).await {
             Ok(result) => result.map_err(|error| format!("{error:#}")),
-            Err(_) => Err("Pemeriksaan paket melewati batas 30 detik.".into()),
+            Err(_) => Err(tr("Package inspection exceeded 30 seconds.", "Pemeriksaan paket melewati batas 30 detik.").into()),
         };
         let _ = timeout(Duration::from_secs(2), channel.close()).await;
         let _ = events.send(Event::Inventory(result)).await;
@@ -839,6 +915,7 @@ async fn start_inspection(session: &client::Handle<Handler>, events: Events) -> 
 }
 
 async fn read_inventory(channel: &mut russh::Channel<client::Msg>) -> Result<crate::packages::Inventory> {
+    use crate::i18n::tr;
     channel.exec(true, crate::packages::inventory_command()).await?;
     let mut output = Vec::new();
     let mut error_output = Vec::new();
@@ -846,7 +923,7 @@ async fn read_inventory(channel: &mut russh::Channel<client::Msg>) -> Result<cra
     while let Some(message) = channel.wait().await {
         match message {
             ChannelMsg::Data { data } => {
-                if output.len() + data.len() > 4 * 1024 * 1024 { bail!("Inventaris melebihi batas 4 MiB"); }
+                if output.len() + data.len() > 4 * 1024 * 1024 { bail!("{}", tr("Package inventory exceeded the 4 MiB limit", "Inventaris melebihi batas 4 MiB")); }
                 output.extend_from_slice(&data);
             }
             ChannelMsg::ExtendedData { data, .. } => {
@@ -854,13 +931,13 @@ async fn read_inventory(channel: &mut russh::Channel<client::Msg>) -> Result<cra
                 error_output.extend_from_slice(&data[..data.len().min(remaining)]);
             }
             ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
-            ChannelMsg::Failure | ChannelMsg::ExitSignal { .. } => bail!("Server menolak atau menghentikan pemeriksaan paket"),
+            ChannelMsg::Failure | ChannelMsg::ExitSignal { .. } => bail!("{}", tr("Server rejected or terminated package inspection", "Server menolak atau menghentikan pemeriksaan paket")),
             ChannelMsg::Close => break,
             _ => {},
         }
     }
     if exit_status != Some(0) {
-        bail!("Pemeriksaan paket gagal (status {exit_status:?}): {}", String::from_utf8_lossy(&error_output));
+        bail!("{} (status {exit_status:?}): {}", tr("Package inspection failed", "Pemeriksaan paket gagal"), String::from_utf8_lossy(&error_output));
     }
     crate::packages::Inventory::parse(&output)
 }
@@ -870,7 +947,7 @@ async fn wait_success(channel: &mut russh::Channel<client::Msg>, events: &Events
         match channel.wait().await {
             Some(ChannelMsg::Success) => return Ok(()),
             Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => events.channel_output(&data, update).await?,
-            Some(ChannelMsg::Failure | ChannelMsg::Close) | None => bail!("Server menolak PTY atau shell interaktif"),
+            Some(ChannelMsg::Failure | ChannelMsg::Close) | None => bail!("{}", crate::i18n::tr("Server rejected PTY or interactive shell", "Server menolak PTY atau shell interaktif")),
             _ => {},
         }
     }
