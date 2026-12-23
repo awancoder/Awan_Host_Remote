@@ -46,6 +46,11 @@ pub enum Event {
     DockerEnd(Result<(), String>),
     /// Bytes of a backup written to the local file so far.
     DockerProgress(u64),
+    /// Bytes of a downloaded file or folder archive written so far.
+    DownloadProgress(u64),
+    /// A warning is returned when the archive was saved but files changed
+    /// while being read.
+    DownloadEnd(Result<Option<String>, String>),
     /// Container name the query ran in, and its result.
     DockerDb(String, Result<crate::docker_db::Reply, String>),
     Live(crate::live::Kind, Result<crate::live::Report, String>),
@@ -72,6 +77,9 @@ pub enum Command {
     /// Runs a download action (backup) and writes its stdout to `local`.
     DockerDownload { action: crate::docker::Action, local: PathBuf },
     DockerCancel,
+    /// Saves a remote file, or a folder as `.tar.gz`, to `local` on this computer.
+    Download { remote: String, folder: bool, local: PathBuf },
+    DownloadCancel,
     DockerDb(crate::docker_db::Request),
     Live(crate::live::Request),
     Stalwart(crate::stalwart::Request),
@@ -289,6 +297,12 @@ async fn run(
         .await.context(tr("SSH handshake/host verification timed out after 120 seconds", "Negosiasi SSH/verifikasi host melewati batas 120 detik"))??;
     events.send(Event::Status(tr("Authenticating...", "Mengautentikasi..."))).await?;
     let authentication = async {
+        // Like OpenSSH, try "none" first: some gateways identify the client by
+        // username alone (a token) and accept neither passwords nor keys.
+        let none = session.authenticate_none(&host.user).await?;
+        if none.success() {
+            return Ok(none);
+        }
         if host.key_auth {
             let key_path = credentials.key_path.clone();
             let passphrase = credentials.secret.clone();
@@ -340,6 +354,8 @@ async fn run(
     // page. It is not waited for when the shell ends: the session closes it.
     let mut docker_run_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut docker_cancel: Option<oneshot::Sender<()>> = None;
+    let mut download_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut download_cancel: Option<oneshot::Sender<()>> = None;
     let mut docker_db_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut docker_stats_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut docker_resources_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -569,6 +585,25 @@ async fn run(
                 Some(Command::DockerDownload { .. }) => events.send(Event::DockerEnd(Err(tr("Stop or wait for the running Docker action.", "Hentikan atau tunggu aksi Docker yang sedang berjalan.").into()))).await?,
                 Some(Command::DockerCancel) => {
                     if let Some(cancel) = docker_cancel.take() { let _ = cancel.send(()); }
+                },
+                Some(Command::Download { remote, folder, local }) if download_task.as_ref().is_none_or(|task| task.is_finished()) => {
+                    match download_command(&remote, folder) {
+                        Err(error) => events.send(Event::DownloadEnd(Err(format!("{error:#}")))).await?,
+                        Ok(command) => match timeout(Duration::from_secs(10), session.channel_open_session()).await {
+                            Ok(Ok(channel)) => {
+                                let (cancel, cancelled) = oneshot::channel();
+                                download_cancel = Some(cancel);
+                                download_task = Some(tokio::spawn(download_file(channel, command, folder, local, cancelled, events.clone())));
+                            }
+                            Ok(Err(error)) => events.send(Event::DownloadEnd(Err(format!("{}: {error}", tr("Failed to open file channel", "Gagal membuka channel file"))))).await?,
+                            Err(_) => events.send(Event::DownloadEnd(Err(tr("Opening file channel timed out.", "Membuka channel file timeout.").into()))).await?,
+                        },
+                    }
+                },
+                // The UI allows one download at a time, so this cannot replace its state.
+                Some(Command::Download { .. }) => {},
+                Some(Command::DownloadCancel) => {
+                    if let Some(cancel) = download_cancel.take() { let _ = cancel.send(()); }
                 },
                 Some(Command::Live(request)) if live_task.as_ref().is_none_or(|task| task.is_finished()) => {
                     let kind = request.kind;
@@ -897,6 +932,99 @@ async fn stream_download(channel: &mut russh::Channel<client::Msg>, command: Str
         Some(0) => bail!("{}", tr("Empty dump; nothing was saved.", "Dump kosong; tidak ada yang disimpan.")),
         Some(code) => bail!("{} (exit code {code}); {}", tr("Backup failed", "Backup gagal"), tr("see messages above.", "lihat pesan di atas.")),
         None => bail!("{}", tr("Channel closed without an exit code; backup treated as failed.", "Channel ditutup tanpa exit code; backup dianggap gagal.")),
+    }
+}
+
+/// The command that streams `remote` to stdout: the file itself, or a folder
+/// as a compressed tar archive.
+fn download_command(remote: &str, folder: bool) -> Result<String> {
+    use crate::i18n::tr;
+    if !remote.starts_with('/') || remote.len() > 4096 || remote.chars().any(char::is_control) {
+        bail!("{}", tr("Use an absolute Linux path without control characters.", "Gunakan path absolut Linux tanpa karakter kontrol."));
+    }
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\"'\"'"));
+    if !folder { return Ok(format!("cat -- {}", quote(remote))); }
+    let (parent, name) = remote.trim_end_matches('/').rsplit_once('/')
+        .filter(|(_, name)| !name.is_empty() && *name != "." && *name != "..")
+        .ok_or_else(|| anyhow::anyhow!("{}", tr("The root folder cannot be downloaded as one archive.", "Folder root tidak dapat diunduh sebagai satu arsip.")))?;
+    let parent = if parent.is_empty() { "/" } else { parent };
+    Ok(format!("tar -C {} -czf - -- {}", quote(parent), quote(name)))
+}
+
+/// Writes the stream to `<local>.part` and renames it to `local` only after a
+/// clean exit, so a failed or stopped download leaves nothing under the name.
+async fn download_file(mut channel: russh::Channel<client::Msg>, command: String, folder: bool, local: PathBuf, mut cancelled: oneshot::Receiver<()>, events: Events) {
+    use tokio::time::timeout;
+    let partial = partial_path(&local);
+    let result = stream_file(&mut channel, command, folder, &partial, &mut cancelled, &events).await;
+    let _ = timeout(Duration::from_secs(2), channel.close()).await;
+    let result = match result {
+        Ok(warning) => std::fs::rename(&partial, &local).map(|()| warning).map_err(|error| {
+            let _ = std::fs::remove_file(&partial);
+            format!("{} {}: {error}", crate::i18n::tr("The file could not be saved as", "File tidak dapat disimpan sebagai"), local.display())
+        }),
+        Err(error) => {
+            let _ = std::fs::remove_file(&partial);
+            Err(format!("{error:#}"))
+        }
+    };
+    let _ = events.send(Event::DownloadEnd(result)).await;
+}
+
+pub fn partial_path(local: &std::path::Path) -> PathBuf {
+    let mut partial = local.as_os_str().to_owned();
+    partial.push(".part");
+    PathBuf::from(partial)
+}
+
+async fn stream_file(channel: &mut russh::Channel<client::Msg>, command: String, folder: bool, partial: &std::path::Path, cancelled: &mut oneshot::Receiver<()>, events: &Events) -> Result<Option<String>> {
+    use std::io::Write;
+    use tokio::time::timeout;
+    use crate::i18n::tr;
+    let file = std::fs::File::create(partial).with_context(|| format!("{} {}", tr("Unable to create file", "Tidak dapat membuat file"), partial.display()))?;
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
+    timeout(Duration::from_secs(10), channel.exec(true, command)).await.context(tr("Starting the download timed out", "Memulai unduhan timeout"))??;
+    let _ = channel.eof().await;
+    let (mut bytes, mut reported) = (0u64, 0u64);
+    let mut errors = Vec::new();
+    let mut exit_status = None;
+    loop {
+        tokio::select! {
+            _ = &mut *cancelled => {
+                let _ = timeout(Duration::from_secs(2), channel.signal(russh::Sig::TERM)).await;
+                bail!("{}", tr("Download stopped; the partial file was removed.", "Unduhan dihentikan; file sebagian sudah dihapus."));
+            },
+            message = channel.wait() => match message {
+                Some(ChannelMsg::Data { data }) => {
+                    writer.write_all(&data).with_context(|| format!("{} {}", tr("Failed to write to", "Gagal menulis ke"), partial.display()))?;
+                    bytes += data.len() as u64;
+                    if bytes - reported >= 512 * 1024 {
+                        reported = bytes;
+                        events.send(Event::DownloadProgress(bytes)).await?;
+                    }
+                }
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    let room = 2048usize.saturating_sub(errors.len());
+                    errors.extend_from_slice(&data[..data.len().min(room)]);
+                }
+                Some(ChannelMsg::ExitStatus { exit_status: code }) => exit_status = Some(code),
+                Some(ChannelMsg::ExitSignal { signal_name, .. }) => bail!("{} {signal_name:?}.", tr("Download stopped by signal", "Unduhan berhenti karena sinyal")),
+                Some(ChannelMsg::Close) | None => break,
+                _ => {}
+            },
+        }
+    }
+    writer.flush().context(tr("Failed to save the file", "Gagal menyimpan file"))?;
+    writer.into_inner().map_err(|error| anyhow::anyhow!("{}: {}", tr("Failed to save the file", "Gagal menyimpan file"), error.error()))?
+        .sync_all().context(tr("Failed to sync the file to disk", "Gagal menyimpan file ke disk"))?;
+    events.send(Event::DownloadProgress(bytes)).await?;
+    let message = String::from_utf8_lossy(&errors).trim().to_string();
+    match exit_status {
+        Some(0) => Ok(None),
+        // GNU tar's "the archive is complete but a file changed meanwhile".
+        Some(1) if folder && (message.contains("file changed as we read it") || message.contains("removed before we read it")) => Ok(Some(message)),
+        Some(code) => bail!("{} (exit code {code}): {message}", tr("Download failed", "Unduhan gagal")),
+        None => bail!("{}", tr("Channel closed without an exit code; the download was discarded.", "Channel ditutup tanpa exit code; unduhan dibuang.")),
     }
 }
 

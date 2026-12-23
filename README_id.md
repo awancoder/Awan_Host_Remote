@@ -15,10 +15,11 @@ Aplikasi desktop **Rust native** untuk menghubungkan dan mengelola server Linux 
 - **Verifikasi host key**: host baru menampilkan fingerprint SHA-256 untuk dicocokkan; host key yang berubah ditolak.
 - **Login tersimpan** di Windows Credential Manager atau keyring Linux (GNOME Keyring/KWallet via Secret Service), bukan file plaintext, satu profil per alamat IP. Login yang gagal tidak menimpa login lama.
 - Beberapa host dapat terhubung bersamaan; sidebar menampilkan setiap host aktif beserta halamannya.
+- **Impor dari SSH config**: menambahkan host yang ada di `~/.ssh/config` (alias, alamat, port, user, path key).
 
 ### Summary
 
-Identitas server (hostname, OS, kernel, uptime), pemakaian CPU, RAM, dan disk, serta tombol **Update System**, **Reboot**, dan **Shutdown** dengan konfirmasi.
+Identitas server (hostname, OS, kernel, uptime), pemakaian CPU, RAM, dan disk, serta tombol **Update System**, **Reboot**, dan **Shutdown** dengan konfirmasi. **Analisis pemakaian disk** menelusuri folder dan file terbesar pada disk yang terpasang.
 
 ### Terminal
 
@@ -30,9 +31,11 @@ Identitas server (hostname, OS, kernel, uptime), pemakaian CPU, RAM, dan disk, s
 - **Explorer** bertingkat untuk folder remote; klik area kosong untuk kembali menargetkan folder Home.
 - Buat file/folder, **import** file atau folder dari komputer (maks. 25 MiB per file), salin, tempel, ganti nama, **pindahkan** (pemilih folder tujuan), hapus, dan **chmod** (grid Pemilik/Grup/Lainnya × Baca/Tulis/Eksekusi, preset, rekursif).
 - Editor teks dengan syntax highlighting, status tersimpan/belum, dan pemeriksaan konflik sebelum menyimpan.
+- Buka sampai 12 file sekaligus dalam **tab**, masing-masing menyimpan draft dan riwayat undo sendiri. Pintasan: Ctrl+S simpan, Ctrl+W tutup tab, Ctrl+Tab tab berikutnya.
 - **Preview Markdown** untuk file `.md`.
 - **Git**: clone repository, panduan login Git via SSH (GitHub/GitLab) yang menampilkan username, serta Status/Pull/Push pada folder repository.
 - Buka folder di terminal, dan jalankan `docker compose up -d --build` langsung dari file compose.
+- **Unduh** file, atau folder sebagai `.tar.gz`, ke komputer lewat klik kanan di Explorer.
 
 ### Docker
 
@@ -47,12 +50,34 @@ Identitas server (hostname, OS, kernel, uptime), pemakaian CPU, RAM, dan disk, s
 Dibuka dari tombol tabel pada container database di halaman Docker.
 
 - Kiri: pohon **database → tabel** dengan perkiraan jumlah baris.
-- Kanan, tab **Data**: tabel data (virtualized, kolom bisa diubah lebarnya, Shift + scroll untuk geser ke samping) dengan pagination 100 baris.
-- Tab **SQL**: editor query dengan template (SELECT, CREATE TABLE, INSERT, UPDATE, DELETE). Query baca dijalankan dalam sesi read-only; **DDL/DML selalu meminta konfirmasi**, dengan peringatan khusus untuk DROP/TRUNCATE/DELETE/ALTER. Di PostgreSQL seluruh skrip berjalan dalam satu transaksi.
+- Tab **Data**: tabel data (virtualized, kolom bisa diubah lebarnya, Shift + scroll untuk geser ke samping) dengan pagination 100 baris dan pengurutan kolom.
+- Tab **Structure**: kolom, index, dan foreign key tabel yang dipilih.
+- Tab **SQL**: editor query dengan template. SELECT, SHOW, dan EXPLAIN dijalankan dalam sesi read-only.
+- **Default hanya baca.** Pindah ke **Mode edit** untuk memunculkan form:
+  - membuat dan menghapus database, tabel, dan view; mengganti nama dan truncate tabel;
+  - menambah, mengubah, dan menghapus kolom, index, primary key, dan foreign key;
+  - menambah, mengubah, menduplikat, dan menghapus baris (ubah dan hapus butuh primary key atau unique index).
+- Setiap form menampilkan SQL sebelum dijalankan. Penghapusan meminta konfirmasi, dan menghapus database atau tabel meminta Anda mengetik namanya.
 
 ### Firewall
 
-Status UFW/firewalld, port yang listening, serta tambah/hapus aturan port dengan konfirmasi dan peringatan bila perubahan dapat memutus akses SSH.
+Status UFW/firewalld serta tambah/hapus aturan port dengan konfirmasi dan peringatan bila perubahan dapat memutus akses SSH.
+
+### Services, Processes, dan Ports
+
+- **Services**: unit systemd dengan pencarian dan filter; start, stop, restart, enable/disable saat boot, dan buka log service.
+- **Processes**: CPU dan RAM per proses, bisa diurutkan dan dicari; hentikan atau paksa matikan.
+- **Ports**: port TCP/UDP yang listening beserta alamat bind dan proses pemiliknya, serta **tunnel SSH** yang membawa port server ke `127.0.0.1` di komputer Anda.
+
+### Logs, Schedules, dan Security
+
+- **Logs**: journal sistem (semua, error, login, kernel, satu service) dan file di `/var/log`, dengan penyaring baris.
+- **Schedules**: tambah, jeda, dan hapus cron job akun; lihat cron root/sistem dan systemd timer.
+- **Security**: daftar periksa (pengaturan login SSH, firewall, Fail2ban, update otomatis, reboot tertunda, akun root tambahan, login gagal), SSH key yang terdaftar, akun yang bisa login, dan riwayat login.
+
+### Snippets
+
+Perintah yang sering dipakai, disimpan di komputer Anda (teks biasa, jangan berisi rahasia) dan dijalankan di terminal host aktif.
 
 ### Applications
 
@@ -80,7 +105,8 @@ Tema terang/gelap, bahasa tampilan (**Indonesia / English**) dengan ikon bendera
 **Server**
 
 - Linux dengan SSH.
-- **Python 3** untuk Summary, Firewall, dan operasi file/folder.
+- **Python 3** untuk Summary, Firewall, halaman pengelolaan server, dan operasi file/folder.
+- **systemd** untuk halaman Services dan Logs (file log di `/var/log` tetap bisa dibaca tanpa systemd).
 - **Docker** (dan Docker Compose) untuk halaman Docker; `mariadb`/`mysql` atau `psql` di dalam container database untuk Database Browser dan backup.
 - APT atau DNF untuk halaman Applications. Tindakan yang membutuhkan root memakai `sudo`.
 
@@ -140,6 +166,9 @@ sudo apt install ./target/debian/awan-host-manager_*.deb
 | `src/terminal_widget.rs`                  | Widget terminal (render grid, keyboard, salin/tempel).                                           |
 | `src/host_store.rs`                       | Normalisasi alamat dan penyimpanan login di Windows Credential Manager / Secret Service (Linux). |
 | `src/live.rs`, `src/live_remote.py`       | Pembacaan Summary/Firewall dan tindakan server (firewall, reboot/shutdown).                      |
+| `src/system.rs`, `src/system_remote.py`   | Services, proses, port, log, jadwal, keamanan, dan pemakaian disk: pembacaan serta tindakan.     |
+| `src/app/`                                | UI halaman pengelolaan server, snippets, unduhan, dan impor host.                                 |
+| `src/snippets.rs`, `src/ssh_config.rs`    | Perintah tersimpan, dan pembacaan host dari konfigurasi klien OpenSSH.                            |
 | `src/remote_file.rs`                      | Baca/simpan file remote dengan pemeriksaan revisi dan penulisan atomik.                          |
 | `src/remote_directory.rs`, `.py`          | Daftar isi folder remote.                                                                        |
 | `src/remote_fs.rs`                        | Operasi file manager: buat, hapus, ganti nama, salin, unggah, chmod.                             |
@@ -148,6 +177,7 @@ sudo apt install ./target/debian/awan-host-manager_*.deb
 | `src/docker.rs`                           | Daftar container, statistik CPU/RAM, dan aksi Docker.                                            |
 | `src/docker_access.rs`                    | Pemeriksaan akses Docker (grup `docker`).                                                        |
 | `src/docker_db.rs`                        | Query database di container untuk Database Browser.                                              |
+| `src/db_sql.rs`                           | Penyusun SQL untuk form Database Browser (DDL dan perubahan baris).                              |
 | `build.rs`                                | Stack thread utama 8 MB, ikon, dan info versi di Windows.                                        |
 | `packaging/linux/`                        | Entri `.desktop` untuk paket `.deb`.                                                             |
 

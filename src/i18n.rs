@@ -124,7 +124,7 @@ impl Language {
     }
 }
 
-fn settings_path() -> Option<std::path::PathBuf> {
+pub(crate) fn settings_path() -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("APPDATA").map(|dir| {
@@ -276,13 +276,10 @@ pub struct Strings {
     pub summary_storage: &'static str,
     pub summary_memory_note: &'static str,
     pub summary_storage_note: &'static str,
-    pub summary_hostname: &'static str,
-    pub summary_os: &'static str,
     pub summary_kernel: &'static str,
     pub summary_cpu_model: &'static str,
     pub summary_swap: &'static str,
     pub summary_uptime: &'static str,
-    pub summary_ssh: &'static str,
     pub summary_ssh_connected: &'static str,
     pub summary_ip: &'static str,
     pub summary_network_ips: &'static str,
@@ -290,10 +287,6 @@ pub struct Strings {
     pub summary_copied: &'static str,
     pub summary_refresh_note: &'static str,
     pub summary_disks_heading: &'static str,
-    pub summary_disk_mount: &'static str,
-    pub summary_disk_device: &'static str,
-    pub summary_disk_fstype: &'static str,
-    pub summary_disk_usage: &'static str,
     pub summary_updates_heading: &'static str,
     pub summary_updates_none: &'static str,
     pub summary_reboot_required: &'static str,
@@ -523,7 +516,6 @@ pub struct Strings {
     pub db_browser_heading: &'static str,
     pub db_browser_back: &'static str,
     pub db_browser_pick_container: &'static str,
-    pub db_browser_read_only: &'static str,
     pub db_browser_loading: &'static str,
     pub db_browser_no_databases: &'static str,
     pub db_browser_no_tables: &'static str,
@@ -538,7 +530,6 @@ pub struct Strings {
     pub db_menu_backup_sql: &'static str,
     pub db_menu_export_csv: &'static str,
     pub db_truncate_dialog_title: &'static str,
-    pub db_truncate_dialog_warning: &'static str,
     pub db_truncate_dialog_ok: &'static str,
     pub fs_menu_chmod: &'static str,
     pub fs_menu_info: &'static str,
@@ -586,8 +577,6 @@ pub struct Strings {
     pub fs_chmod_dir_no_exec: &'static str,
     pub fs_chmod_world_writable: &'static str,
     pub fs_chmod_apply: &'static str,
-    pub tools_column_package: &'static str,
-    pub tools_column_version: &'static str,
     pub fs_move_pick_hint: &'static str,
     pub fs_move_current: &'static str,
     pub fs_move_loading: &'static str,
@@ -728,6 +717,7 @@ pub struct Strings {
     pub docker_image_remove: &'static str,
     pub docker_prune_dangling: &'static str,
     pub docker_prune_unused: &'static str,
+    pub docker_prune_build_cache: &'static str,
     pub docker_volume_create: &'static str,
     pub docker_volume_title: &'static str,
     pub docker_volume_label: &'static str,
@@ -844,13 +834,10 @@ const EN: Strings = Strings {
     summary_storage: "STORAGE /",
     summary_memory_note: "MemTotal − MemAvailable",
     summary_storage_note: "Server root filesystem",
-    summary_hostname: "Hostname",
-    summary_os: "OS",
     summary_kernel: "Kernel",
     summary_cpu_model: "CPU Model",
     summary_swap: "Swap",
     summary_uptime: "Uptime",
-    summary_ssh: "SSH",
     summary_ssh_connected: "Connected to active host",
     summary_ip: "IP address",
     summary_network_ips: "Network IPs",
@@ -858,10 +845,6 @@ const EN: Strings = Strings {
     summary_copied: "Copied to clipboard",
     summary_refresh_note: "Refreshes every 5 seconds while Summary is open.",
     summary_disks_heading: "Storage Devices",
-    summary_disk_mount: "Mount",
-    summary_disk_device: "Device",
-    summary_disk_fstype: "Filesystem",
-    summary_disk_usage: "Used / Total",
     summary_updates_heading: "System Updates",
     summary_updates_none: "System is up to date.",
     summary_reboot_required: "A reboot is required to finish applying recent updates.",
@@ -1074,7 +1057,7 @@ const EN: Strings = Strings {
     db_sql_run: "Run",
     db_sql_running: "Running query...",
     db_sql_no_result: "The query finished with no rows.",
-    db_sql_hint: "SELECT, SHOW, and EXPLAIN run right away in a read-only session. CREATE, INSERT, UPDATE, DELETE, ALTER, and DROP ask for confirmation first. The query runs in the database selected on the left.",
+    db_sql_hint: "SELECT, SHOW, and EXPLAIN run right away in a read-only session. CREATE, INSERT, UPDATE, DELETE, ALTER, and DROP need Edit mode and ask for confirmation first. The query runs in the database selected on the left.",
     db_sql_confirm_title: "Run this query? It changes the database",
     db_sql_confirm_destructive_title: "Run this query? It deletes or alters data",
     docker_browse_data: "Browse data (databases & tables)",
@@ -1084,7 +1067,6 @@ const EN: Strings = Strings {
     db_browser_heading: "Database Browser",
     db_browser_back: "Docker",
     db_browser_pick_container: "Open a database container from the Docker page with the table button.",
-    db_browser_read_only: "READ ONLY",
     db_browser_loading: "Loading...",
     db_browser_no_databases: "No databases found.",
     db_browser_no_tables: "No tables",
@@ -1099,7 +1081,6 @@ const EN: Strings = Strings {
     db_menu_backup_sql: "Backup table (.sql)...",
     db_menu_export_csv: "Export to Excel (.csv)...",
     db_truncate_dialog_title: "Truncate Table",
-    db_truncate_dialog_warning: "This will permanently delete all rows in this table. This action cannot be undone.",
     db_truncate_dialog_ok: "Truncate Table",
     fs_menu_chmod: "Permissions (chmod)",
     fs_menu_info: "Properties (Info)",
@@ -1147,8 +1128,6 @@ const EN: Strings = Strings {
     fs_chmod_dir_no_exec: "Without Execute for the owner, this folder cannot be opened, even by you.",
     fs_chmod_world_writable: "Write for Others lets every account on the server change this. Usually not wanted.",
     fs_chmod_apply: "Apply",
-    tools_column_package: "Package",
-    tools_column_version: "Version",
     fs_move_pick_hint: "Click the destination folder, then Move. Click the arrow to open a folder without choosing it.",
     fs_move_current: "current location",
     fs_move_loading: "Loading...",
@@ -1287,6 +1266,7 @@ const EN: Strings = Strings {
     docker_image_remove: "Delete image",
     docker_prune_dangling: "Remove untagged",
     docker_prune_unused: "Remove all unused",
+    docker_prune_build_cache: "Clear build cache",
     docker_volume_create: "Create volume",
     docker_volume_title: "Create volume",
     docker_volume_label: "Volume name",
@@ -1403,13 +1383,10 @@ const ID: Strings = Strings {
     summary_storage: "STORAGE /",
     summary_memory_note: "MemTotal − MemAvailable",
     summary_storage_note: "Filesystem root server",
-    summary_hostname: "Hostname",
-    summary_os: "OS",
     summary_kernel: "Kernel",
     summary_cpu_model: "Model CPU",
     summary_swap: "Swap",
     summary_uptime: "Uptime",
-    summary_ssh: "SSH",
     summary_ssh_connected: "Terhubung ke host aktif",
     summary_ip: "Alamat IP",
     summary_network_ips: "IP jaringan",
@@ -1417,10 +1394,6 @@ const ID: Strings = Strings {
     summary_copied: "Disalin ke clipboard",
     summary_refresh_note: "Pembaruan setiap 5 detik saat Summary terbuka.",
     summary_disks_heading: "Perangkat Penyimpanan",
-    summary_disk_mount: "Mount",
-    summary_disk_device: "Device",
-    summary_disk_fstype: "Filesystem",
-    summary_disk_usage: "Terpakai / Total",
     summary_updates_heading: "Update Sistem",
     summary_updates_none: "Sistem sudah yang terbaru.",
     summary_reboot_required: "Reboot diperlukan untuk menyelesaikan penerapan pembaruan terbaru.",
@@ -1633,7 +1606,7 @@ const ID: Strings = Strings {
     db_sql_run: "Jalankan",
     db_sql_running: "Menjalankan query...",
     db_sql_no_result: "Query selesai tanpa baris hasil.",
-    db_sql_hint: "SELECT, SHOW, dan EXPLAIN langsung dijalankan dalam sesi hanya-baca. CREATE, INSERT, UPDATE, DELETE, ALTER, dan DROP meminta konfirmasi dulu. Query dijalankan di database yang dipilih di sebelah kiri.",
+    db_sql_hint: "SELECT, SHOW, dan EXPLAIN langsung dijalankan dalam sesi hanya-baca. CREATE, INSERT, UPDATE, DELETE, ALTER, dan DROP perlu Mode edit dan meminta konfirmasi dulu. Query dijalankan di database yang dipilih di sebelah kiri.",
     db_sql_confirm_title: "Jalankan query ini? Database akan berubah",
     db_sql_confirm_destructive_title: "Jalankan query ini? Data/struktur akan dihapus atau diubah",
     docker_browse_data: "Lihat data (database & tabel)",
@@ -1643,7 +1616,6 @@ const ID: Strings = Strings {
     db_browser_heading: "Database Browser",
     db_browser_back: "Docker",
     db_browser_pick_container: "Buka container database dari halaman Docker lewat tombol tabel.",
-    db_browser_read_only: "HANYA BACA",
     db_browser_loading: "Memuat...",
     db_browser_no_databases: "Tidak ada database.",
     db_browser_no_tables: "Tidak ada tabel",
@@ -1658,7 +1630,6 @@ const ID: Strings = Strings {
     db_menu_backup_sql: "Backup data (.sql)...",
     db_menu_export_csv: "Export ke Excel (.csv)...",
     db_truncate_dialog_title: "Truncate Tabel",
-    db_truncate_dialog_warning: "Tindakan ini akan menghapus seluruh data pada tabel ini secara permanen. Tidak dapat dibatalkan.",
     db_truncate_dialog_ok: "Truncate Tabel",
     fs_menu_chmod: "Ubah izin (chmod)",
     fs_menu_info: "Informasi (Info)",
@@ -1706,8 +1677,6 @@ const ID: Strings = Strings {
     fs_chmod_dir_no_exec: "Tanpa izin Eksekusi untuk pemilik, folder ini tidak bisa dibuka, bahkan oleh Anda.",
     fs_chmod_world_writable: "Izin Tulis untuk Lainnya membuat semua akun di server bisa mengubahnya. Biasanya tidak diinginkan.",
     fs_chmod_apply: "Terapkan",
-    tools_column_package: "Paket",
-    tools_column_version: "Versi",
     fs_move_pick_hint: "Klik folder tujuan, lalu Move. Klik panah untuk membuka folder tanpa memilihnya.",
     fs_move_current: "lokasi sekarang",
     fs_move_loading: "Memuat...",
@@ -1846,6 +1815,7 @@ const ID: Strings = Strings {
     docker_image_remove: "Hapus image",
     docker_prune_dangling: "Hapus yang tanpa tag",
     docker_prune_unused: "Hapus semua yang tak terpakai",
+    docker_prune_build_cache: "Bersihkan build cache",
     docker_volume_create: "Buat volume",
     docker_volume_title: "Buat volume",
     docker_volume_label: "Nama volume",
@@ -2388,17 +2358,6 @@ pub fn maintenance_running(lang: Language, task: &str) -> String {
     }
 }
 
-pub fn inventory_summary(lang: Language, manager: &str, count: usize) -> String {
-    match lang {
-        Language::English => {
-            format!("{manager} · {count} installed package(s) · status from the last check")
-        }
-        Language::Indonesian => {
-            format!("{manager} · {count} paket terpasang · status dari pemeriksaan terakhir")
-        }
-    }
-}
-
 pub fn matching_packages(lang: Language, count: usize) -> String {
     match lang {
         Language::English => format!("{count} matching package(s)"),
@@ -2677,6 +2636,13 @@ pub fn docker_confirm_title(lang: Language, action: &crate::docker::Action) -> S
                 format!("Hapus volume {name} beserta datanya?")
             }
         }
+        Action::BuildCachePrune => {
+            if english {
+                "Clear the build cache?".into()
+            } else {
+                "Bersihkan build cache?".into()
+            }
+        }
         Action::VolumePrune => {
             if english {
                 "Remove unused volumes and their data?".into()
@@ -2715,19 +2681,6 @@ pub fn docker_in_use_delete(lang: Language, containers: &[String]) -> String {
 }
 
 /// One `docker system df` row: count, size, and what pruning would free.
-pub fn docker_disk_usage(lang: Language, usage: &crate::docker::DiskUsage) -> String {
-    match lang {
-        Language::English => format!(
-            "{} total ({} in use) Â· {} on disk Â· {} reclaimable",
-            usage.total, usage.active, usage.size, usage.reclaimable
-        ),
-        Language::Indonesian => format!(
-            "{} total ({} dipakai) Â· {} di disk Â· {} dapat dibebaskan",
-            usage.total, usage.active, usage.size, usage.reclaimable
-        ),
-    }
-}
-
 pub fn docker_resource_count(lang: Language, shown: usize, total: usize) -> String {
     match (lang, shown == total) {
         (Language::English, true) => format!("{total} item(s)"),
@@ -2765,6 +2718,9 @@ pub fn docker_confirm_desc(lang: Language, host: &str, action: &crate::docker::A
         (Language::English, Action::VolumePrune) => {
             "Volumes that no container uses are permanently deleted together with their data. On Docker 23+ only anonymous volumes are removed; named volumes are kept."
         }
+        (Language::English, Action::BuildCachePrune) => {
+            "All build cache on this server is deleted to free disk space. Images, containers, and volumes are kept; the next build takes longer."
+        }
         (Language::English, _) => {
             "The service is briefly interrupted while its container restarts or is recreated."
         }
@@ -2792,6 +2748,9 @@ pub fn docker_confirm_desc(lang: Language, host: &str, action: &crate::docker::A
         (Language::Indonesian, Action::VolumePrune) => {
             "Volume yang tidak dipakai container mana pun dihapus permanen beserta datanya. Pada Docker 23+ hanya volume anonim yang dihapus; named volume tetap disimpan."
         }
+        (Language::Indonesian, Action::BuildCachePrune) => {
+            "Seluruh build cache di server ini dihapus untuk mengosongkan disk. Image, container, dan volume tetap disimpan; build berikutnya lebih lama."
+        }
         (Language::Indonesian, _) => {
             "Service sempat terhenti sebentar selama container di-restart atau dibuat ulang."
         }
@@ -2799,22 +2758,6 @@ pub fn docker_confirm_desc(lang: Language, host: &str, action: &crate::docker::A
     match lang {
         Language::English => format!("Target host: {host}\n{effect}\n\n{command}"),
         Language::Indonesian => format!("Host tujuan: {host}\n{effect}\n\n{command}"),
-    }
-}
-
-pub fn docker_usage_total(lang: Language, cpu: f32, capacity: u32, memory: &str) -> String {
-    match lang {
-        Language::English => format!("Total running: CPU {cpu:.1}% of {capacity}% · RAM {memory}"),
-        Language::Indonesian => {
-            format!("Total berjalan: CPU {cpu:.1}% dari {capacity}% · RAM {memory}")
-        }
-    }
-}
-
-pub fn docker_io(lang: Language, net: &str, block: &str) -> String {
-    match lang {
-        Language::English => format!("Net {net} · Disk {block}"),
-        Language::Indonesian => format!("Jaringan {net} · Disk {block}"),
     }
 }
 
@@ -2829,13 +2772,6 @@ pub fn docker_exec_title(lang: Language, container: &str) -> String {
     match lang {
         Language::English => format!("Run a command in {container}"),
         Language::Indonesian => format!("Jalankan perintah di {container}"),
-    }
-}
-
-pub fn docker_count(lang: Language, total: usize, running: usize) -> String {
-    match lang {
-        Language::English => format!("{total} containers · {running} running"),
-        Language::Indonesian => format!("{total} container · {running} berjalan"),
     }
 }
 

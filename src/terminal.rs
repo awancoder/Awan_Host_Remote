@@ -6,6 +6,14 @@ use zeroize::Zeroize;
 
 use crate::{model::Host, ssh};
 
+/// A file or folder being saved from the server to this computer.
+pub struct Download {
+    pub name: String,
+    pub local: std::path::PathBuf,
+    pub bytes: u64,
+    pub stopping: bool,
+}
+
 pub struct Terminal {
     connection: Option<ssh::Connection>,
     pub update_running: bool,
@@ -32,6 +40,9 @@ pub struct Terminal {
     pub docker_result: Option<Result<crate::docker_access::Access, String>>,
     /// The Docker page: container list and the streamed output of one action.
     pub docker: crate::docker::State,
+    pub download: Option<Download>,
+    /// Outcome of the last download, taken by the app to notify the user.
+    pub download_finished: Option<Result<String, String>>,
     /// The Database Browser page (opened from a DB container).
     pub db_browser: crate::docker_db::State,
     /// The Stalwart Setup page (opened from a Stalwart container).
@@ -65,6 +76,7 @@ impl Default for Terminal {
             fs_busy: false, fs_result: None,
             git_busy: false, git_result: None,
             docker_busy: false, docker_result: None, docker: Default::default(),
+            download: None, download_finished: None,
             db_browser: Default::default(),
             stalwart: Default::default(),
             caddy: Default::default(),
@@ -121,6 +133,10 @@ impl Terminal {
         if self.docker_busy {
             self.docker_result = Some(Err(tr("SSH disconnected while checking Docker access.", "SSH terputus saat memeriksa akses Docker.").into()));
             self.docker_busy = false;
+        }
+        if let Some(download) = self.download.take() {
+            let _ = std::fs::remove_file(ssh::partial_path(&download.local));
+            self.download_finished = Some(Err(format!("{}: {}", tr("Download interrupted because SSH disconnected", "Unduhan terhenti karena SSH terputus"), download.name)));
         }
         // Container data belongs to the host that just went away.
         self.docker = Default::default();
@@ -331,6 +347,25 @@ impl Terminal {
                 // Image/volume lists also show which containers use them.
                 if self.docker.resources.is_some() || self.docker.resources_error.is_some() { self.request_docker_resources(); }
             }
+            ssh::Event::DownloadProgress(bytes) => {
+                if let Some(download) = &mut self.download { download.bytes = bytes; }
+            }
+            ssh::Event::DownloadEnd(result) => {
+                if let Some(download) = self.download.take() {
+                    self.download_finished = Some(match result {
+                        Ok(warning) => {
+                            let mut message = format!("{} ({}) -> {}", download.name, crate::docker::size_text(download.bytes), download.local.display());
+                            if let Some(warning) = warning {
+                                message.push_str(tr(" (some files changed while being read: ", " (sebagian file berubah saat dibaca: "));
+                                message.push_str(warning.lines().next().unwrap_or_default());
+                                message.push(')');
+                            }
+                            Ok(message)
+                        }
+                        Err(error) => Err(format!("{}: {error}", download.name)),
+                    });
+                }
+            }
             ssh::Event::DockerDb(container, result) => {
                 // A reply for a container the page has since switched away from.
                 let follow_up = if self.db_browser.target.as_ref().is_some_and(|target| target.container == container) {
@@ -374,6 +409,12 @@ impl Terminal {
         self.connected && !self.update_running && !self.inventory_scanning && self.live.busy.is_none()
     }
 
+    /// Whether a management page's change can start. A background read does
+    /// not hold it back, so auto-refresh cannot make the buttons flicker.
+    pub fn can_change(&self) -> bool {
+        self.connected && !self.update_running && !self.inventory_scanning
+    }
+
     pub fn refresh_packages(&mut self) {
         if !self.can_maintain() { return; }
         let Some(connection) = &self.connection else { return; };
@@ -392,7 +433,8 @@ impl Terminal {
     // this same method.
     pub fn start_maintenance(&mut self, action: crate::packages::Maintenance) -> bool {
         use crate::i18n::tr;
-        if !self.can_maintain() { return false; }
+        let change = matches!(&action, crate::packages::Maintenance::System(_));
+        if !(if change { self.can_change() } else { self.can_maintain() }) { return false; }
         if matches!(&action, crate::packages::Maintenance::Install(_) | crate::packages::Maintenance::Remove(_)) && self.inventory.is_none() {
             self.package_error = Some(tr("Reload package inventory before modifying packages.", "Muat ulang inventaris sebelum mengubah paket.").into());
             return false;
@@ -403,6 +445,7 @@ impl Terminal {
             self.error = Some(tr("Operation did not start: connection lost or queue full.", "Operasi belum dimulai: koneksi terputus atau antrean penuh.").into());
             return false;
         }
+        if change { self.live.supersede(); }
         self.update_running = true;
         self.task_title = title;
         self.update_progress = Some((5, tr("Starting process...", "Memulai proses...").into()));
@@ -591,7 +634,11 @@ impl Terminal {
             if matches!(query, crate::docker_db::Query::Rows { .. } | crate::docker_db::Query::LastPage { .. }) {
                 queued.retain(|waiting| !matches!(waiting, crate::docker_db::Query::Rows { .. } | crate::docker_db::Query::LastPage { .. }));
             }
-            if queued.len() < 8 { queued.push_back(query); }
+            if matches!(query, crate::docker_db::Query::Structure { .. }) {
+                queued.retain(|waiting| !matches!(waiting, crate::docker_db::Query::Structure { .. }));
+            }
+            // A statement is never dropped: the page waits for its result.
+            if sql || queued.len() < 8 { queued.push_back(query); }
             return;
         }
         let Some(connection) = &self.connection else { return; };
@@ -686,6 +733,26 @@ impl Terminal {
             let _ = connection.input.try_send(ssh::Command::TunnelClose);
         }
         self.tunnel_open_browser = false;
+    }
+
+    /// Saves `remote` (a folder as `.tar.gz`) to `local`, one at a time.
+    pub fn start_download(&mut self, remote: String, folder: bool, local: std::path::PathBuf) -> Result<(), String> {
+        use crate::i18n::tr;
+        if !self.connected { return Err(tr("SSH is not connected.", "SSH belum terhubung.").into()); }
+        if self.download.is_some() { return Err(tr("Wait for the running download or stop it.", "Tunggu unduhan yang berjalan atau hentikan.").into()); }
+        let connection = self.connection.as_ref().ok_or_else(|| tr("SSH is unavailable", "SSH tidak tersedia"))?;
+        let name = remote.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+        connection.input.try_send(ssh::Command::Download { remote, folder, local: local.clone() })
+            .map_err(|_| tr("SSH queue is full or connection lost.", "Antrean SSH penuh atau koneksi terputus.").to_owned())?;
+        self.download = Some(Download { name, local, bytes: 0, stopping: false });
+        Ok(())
+    }
+
+    pub fn cancel_download(&mut self) {
+        let Some(download) = &mut self.download else { return; };
+        if download.stopping { return; }
+        let Some(connection) = &self.connection else { return; };
+        download.stopping = connection.input.try_send(ssh::Command::DownloadCancel).is_ok();
     }
 
     pub fn request_live(&mut self, request: crate::live::Request) {

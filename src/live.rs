@@ -1,5 +1,5 @@
-//! Live server reads for the Summary and Firewall pages, and the privileged
-//! server actions (firewall changes, reboot/shutdown) they trigger.
+//! Live server reads for the Summary, Firewall, and server management pages,
+//! and the privileged server actions (firewall changes, reboot/shutdown).
 #![allow(dead_code)]
 use std::time::Instant;
 use anyhow::{Context, Result, bail};
@@ -7,10 +7,38 @@ use russh::{Channel, ChannelMsg, client};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind { Summary, Ports, History }
+pub enum Kind { Summary, Ports, History, Services, Processes, Logs, Schedules, Security, Disk }
 impl Kind {
+    pub const ALL: [Self; 9] = [Self::Summary, Self::Ports, Self::History, Self::Services, Self::Processes, Self::Logs, Self::Schedules, Self::Security, Self::Disk];
     pub fn index(self) -> usize { self as usize }
-    pub fn name(self) -> &'static str { match self { Self::Summary => "summary", Self::Ports => "ports", Self::History => "history" } }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Summary => "summary", Self::Ports => "ports", Self::History => "history",
+            Self::Services => "services", Self::Processes => "processes", Self::Logs => "logs",
+            Self::Schedules => "schedules", Self::Security => "security", Self::Disk => "disk",
+        }
+    }
+}
+
+/// Where the Logs page reads from.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogSource { #[default] All, Errors, Auth, Kernel, Unit, File }
+impl LogSource {
+    pub const ALL: [Self; 6] = [Self::All, Self::Errors, Self::Auth, Self::Kernel, Self::Unit, Self::File];
+    fn id(self) -> &'static str {
+        match self { Self::All => "all", Self::Errors => "errors", Self::Auth => "auth", Self::Kernel => "kernel", Self::Unit => "unit", Self::File => "file" }
+    }
+}
+
+/// What the Logs page is showing; `target` is a unit name or a file path.
+#[derive(Clone)]
+pub struct LogQuery { pub source: LogSource, pub target: String, pub lines: u32 }
+impl Default for LogQuery {
+    fn default() -> Self { Self { source: LogSource::All, target: String::new(), lines: 300 } }
+}
+impl LogQuery {
+    /// Echoed back by the server, to tell a current reply from a stale one.
+    fn key(&self) -> String { format!("{}|{}|{}", self.source.id(), self.target, self.lines) }
 }
 
 pub struct Request { pub kind: Kind, pub fields: Zeroizing<Vec<String>> }
@@ -44,9 +72,12 @@ pub struct ArchivePoint { pub ago: u64, pub cpu: f64, pub memory: f64 }
 pub struct Report { pub rows: Vec<Vec<String>> }
 impl Report {
     pub fn value(&self, key: &str) -> &str {
+        self.get(key).unwrap_or_else(|| crate::i18n::tr("Not available", "Tidak tersedia"))
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
         self.rows.iter().find(|row| row.first().is_some_and(|v| v == key))
             .and_then(|row| row.get(1)).map(String::as_str)
-            .unwrap_or_else(|| crate::i18n::tr("Not available", "Tidak tersedia"))
     }
 }
 
@@ -59,10 +90,15 @@ pub const HISTORY_LEN: usize = 60;
 
 #[derive(Default)]
 pub struct State {
-    pub data: [Option<Report>; 3],
-    pub errors: [Option<String>; 3],
-    pub checked: [Option<Instant>; 3],
+    pub data: [Option<Report>; 9],
+    pub errors: [Option<String>; 9],
+    pub checked: [Option<Instant>; 9],
+    pub log: LogQuery,
+    /// Folder the disk usage analysis shows; `None` until asked for.
+    pub disk_path: Option<String>,
     pub busy: Option<Kind>,
+    /// The read now running was asked before something changed; drop it.
+    superseded: bool,
     pub history: Vec<Sample>,
     pub range: Range,
     /// Parsed `point` rows of the last History report, oldest first.
@@ -71,6 +107,8 @@ pub struct State {
 impl State {
     pub fn finish(&mut self, kind: Kind, result: Result<Report, String>) {
         self.busy = None;
+        // Leaving `checked` empty makes the page ask again.
+        if std::mem::take(&mut self.superseded) { return; }
         let index = kind.index();
         self.checked[index] = Some(Instant::now());
         if kind == Kind::History {
@@ -87,6 +125,19 @@ impl State {
                     .filter(|row| row.len() == 4 && row[0] == "point")
                     .filter_map(|row| Some(ArchivePoint { ago: row[1].parse().ok()?, cpu: row[2].parse().ok()?, memory: row[3].parse().ok()? }))
                     .collect();
+            }
+        }
+        // Likewise for a log source or folder the user has moved away from.
+        let expected = match kind {
+            Kind::Logs => Some(("query", self.log.key())),
+            Kind::Disk => Some(("path", self.disk_path.clone().unwrap_or_default())),
+            _ => None,
+        };
+        if let (Some((key, value)), Ok(report)) = (expected, &result) {
+            if report.get(key) != Some(value.as_str()) {
+                self.data[index] = None;
+                self.checked[index] = None;
+                return;
             }
         }
         match result {
@@ -108,11 +159,36 @@ impl State {
         }
     }
     pub fn invalidate(&mut self) {
-        for kind in [Kind::Summary, Kind::Ports, Kind::History] {
+        for kind in Kind::ALL {
             self.data[kind.index()] = None;
             self.checked[kind.index()] = None;
         }
         self.archive.clear();
+    }
+
+    /// The request for `kind`, with the parameters the pages have chosen.
+    pub fn request(&self, kind: Kind) -> Request {
+        let fields = match kind {
+            Kind::History => return Request::history(self.range),
+            Kind::Logs => vec![self.log.source.id().to_string(), self.log.target.clone(), self.log.lines.to_string()],
+            Kind::Disk => vec![self.disk_path.clone().unwrap_or_else(|| "/".into())],
+            _ => Vec::new(),
+        };
+        Request { kind, fields: Zeroizing::new(fields) }
+    }
+
+    /// Drops the result of the read now running; it predates a change.
+    pub fn supersede(&mut self) {
+        self.superseded = self.busy.is_some();
+    }
+
+    /// Forgets a page's data so the next poll reads it again from scratch.
+    pub fn reset(&mut self, kind: Kind) {
+        if self.busy == Some(kind) { self.supersede(); }
+        let index = kind.index();
+        self.data[index] = None;
+        self.errors[index] = None;
+        self.checked[index] = None;
     }
 
     /// Switches the chart's range; a server range is re-read from scratch.
@@ -135,7 +211,12 @@ pub fn percent(used: &str, total: &str) -> Option<f64> {
 }
 
 pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Result<Report> {
-    run_script(channel, python_command(include_str!("live_remote.py")), request.kind.name(), &request.fields).await
+    let page = match request.kind {
+        Kind::Summary | Kind::Ports | Kind::History => include_str!("live_remote.py"),
+        _ => include_str!("system_remote.py"),
+    };
+    let script = [include_str!("remote_common.py"), page, include_str!("remote_main.py")].join("\n");
+    run_script(channel, python_command(&script), request.kind.name(), &request.fields).await
 }
 
 /// `AWAN_LANG=<code> python3 -c '<script>'`, quoted for a POSIX shell.

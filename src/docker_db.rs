@@ -1,9 +1,9 @@
-//! Read-only database browsing inside a MariaDB/MySQL or PostgreSQL
-//! container, for the Database Browser page. Queries run through
-//! `docker exec` with the container's own credentials variables (as the
-//! Docker page's backup does), so no password is typed, shown, or stored
-//! here. Only fixed SELECTs are sent: list databases, list tables, and one
-//! page of a table's rows; names are always quoted as identifiers.
+//! Database access inside a MariaDB/MySQL or PostgreSQL container, for the
+//! Database Browser page. Queries run through `docker exec` with the
+//! container's own credentials variables (as the Docker page's backup does),
+//! so no password is typed, shown, or stored here. Browsing sends fixed
+//! SELECTs in a read-only session; changes are SQL the user confirmed, typed
+//! or built by `db_sql`. Names are always quoted as identifiers.
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, bail};
@@ -56,6 +56,8 @@ pub enum Query {
     Tables(String),
     Rows { db: String, table: Table, offset: usize, sort: Option<Sort> },
     LastPage { db: String, table: Table, sort: Option<Sort> },
+    /// Columns, indexes, and foreign keys of one table.
+    Structure { db: String, table: Table },
     /// SQL typed in the SQL tab. `write: false` runs it in a read-only
     /// session; `write: true` (DDL/DML) only after the user confirmed.
     Sql { db: Option<String>, sql: String, write: bool },
@@ -72,8 +74,65 @@ pub enum SqlResult {
     Message(String),
 }
 
-/// The first keyword, skipping blanks and `--`, `#`, `/* */` comments.
-fn first_keyword(sql: &str) -> String {
+#[derive(Clone)]
+pub struct ColumnInfo {
+    pub name: String,
+    /// The full type as the server writes it, e.g. `varchar(255)`.
+    pub data_type: String,
+    pub nullable: bool,
+    /// The default as a SQL expression, ready to put back in a statement.
+    pub default: Option<String>,
+    /// AUTO_INCREMENT, or a PostgreSQL identity/serial column.
+    pub auto_increment: bool,
+    /// Computed by the server; it can't be written to.
+    pub generated: bool,
+    pub comment: String,
+    /// MariaDB/MySQL attributes a column change has to repeat.
+    pub collation: Option<String>,
+    pub on_update: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct IndexInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub primary: bool,
+    /// PostgreSQL: the constraint owning the index, dropped in its place.
+    pub constraint: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ForeignKey {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub references: Table,
+    pub referenced_columns: Vec<String>,
+    pub on_delete: String,
+    pub on_update: String,
+}
+
+pub struct Structure {
+    pub db: String,
+    pub table: Table,
+    pub columns: Vec<ColumnInfo>,
+    pub indexes: Vec<IndexInfo>,
+    pub foreign_keys: Vec<ForeignKey>,
+}
+
+impl Structure {
+    /// Columns that name exactly one row: the primary key, else a unique
+    /// index over columns that can't be NULL.
+    pub fn row_key(&self) -> Option<&[String]> {
+        let required = |name: &String| self.columns.iter().any(|c| &c.name == name && !c.nullable);
+        self.indexes.iter().find(|index| index.primary)
+            .or_else(|| self.indexes.iter().find(|index| index.unique && index.columns.iter().all(required)))
+            .map(|index| index.columns.as_slice())
+    }
+}
+
+/// The SQL from its first word on, past blanks and `--`, `#`, `/* */` comments.
+fn skip_comments(sql: &str) -> &str {
     let mut rest = sql;
     loop {
         rest = rest.trim_start();
@@ -85,7 +144,20 @@ fn first_keyword(sql: &str) -> String {
             break;
         }
     }
-    rest.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_uppercase()
+    rest
+}
+
+fn first_keyword(sql: &str) -> String {
+    skip_comments(sql).chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_uppercase()
+}
+
+/// PostgreSQL refuses these inside the transaction writes normally run in.
+fn runs_outside_transaction(sql: &str) -> bool {
+    let mut words = skip_comments(sql).split_whitespace().map(str::to_ascii_uppercase);
+    matches!(
+        (words.next().as_deref(), words.next().as_deref()),
+        (Some("CREATE" | "DROP"), Some("DATABASE")) | (Some("VACUUM"), _)
+    )
 }
 
 /// Statements that only read; they run in a read-only session.
@@ -146,36 +218,28 @@ pub enum Reply {
     Databases(Vec<String>),
     Tables { db: String, tables: Vec<Table> },
     Rows(Rows),
+    Structure(Structure),
     LastPage { db: String, table: Table, offset: usize, sort: Option<Sort>, count: usize },
     Sql { db: Option<String>, write: bool, result: SqlResult },
 }
 
 fn quote(value: &str) -> String { format!("'{}'", value.replace('\'', "'\"'\"'")) }
 
-fn ident(kind: DbKind, name: &str) -> String {
+pub fn ident(kind: DbKind, name: &str) -> String {
     match kind {
         DbKind::MySql => format!("`{}`", name.replace('`', "``")),
         DbKind::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
     }
 }
 
-pub fn truncate_sql(kind: DbKind, db: &str, table: &Table) -> String {
-    let from = match (kind, &table.schema) {
-        (DbKind::MySql, _) => format!("{}.{}", ident(kind, db), ident(kind, &table.name)),
-        (DbKind::Postgres, Some(schema)) => format!("{}.{}", ident(kind, schema), ident(kind, &table.name)),
-        (DbKind::Postgres, None) => ident(kind, &table.name),
-    };
-    format!("TRUNCATE TABLE {from};")
-}
-
-fn literal(kind: DbKind, value: &str) -> String {
+pub fn literal(kind: DbKind, value: &str) -> String {
     match kind {
         DbKind::MySql => format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''")),
         DbKind::Postgres => format!("'{}'", value.replace('\'', "''")),
     }
 }
 
-fn valid_name(value: &str) -> bool { !value.is_empty() && value.len() <= 256 && !value.chars().any(|c| c.is_control()) }
+pub fn valid_name(value: &str) -> bool { !value.is_empty() && value.len() <= 256 && !value.chars().any(|c| c.is_control()) }
 
 /// The client run inside the container. MariaDB/MySQL uses root's password
 /// variable (or the app account when only a random root password exists);
@@ -185,6 +249,8 @@ const POSTGRES_CLIENT: &str = r#"PGPASSWORD="${POSTGRES_PASSWORD:-}" exec psql -
 /// Writes: plain output so psql prints its command tags (`INSERT 0 1`), and
 /// `-1` runs the whole script as one transaction (all or nothing).
 const POSTGRES_WRITE_CLIENT: &str = r#"PGPASSWORD="${POSTGRES_PASSWORD:-}" exec psql -X -1 -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "${AWAN_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#;
+/// CREATE/DROP DATABASE and VACUUM: the same, without the transaction.
+const POSTGRES_ADMIN_CLIENT: &str = r#"PGPASSWORD="${POSTGRES_PASSWORD:-}" exec psql -X -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "${AWAN_DB:-${POSTGRES_DB:-${POSTGRES_USER:-postgres}}}""#;
 
 impl Request {
     fn command(&self) -> Result<String> {
@@ -198,8 +264,15 @@ impl Request {
             (DbKind::MySql, _) => (MYSQL_CLIENT, None),
             // PostgreSQL connects to one database at a time.
             (DbKind::Postgres, Query::Databases) => (POSTGRES_CLIENT, None),
-            (DbKind::Postgres, Query::Tables(db) | Query::Rows { db, .. } | Query::LastPage { db, .. }) => (POSTGRES_CLIENT, Some(db.as_str())),
-            (DbKind::Postgres, Query::Sql { db, write, .. }) => (if *write { POSTGRES_WRITE_CLIENT } else { POSTGRES_CLIENT }, db.as_deref()),
+            (DbKind::Postgres, Query::Tables(db) | Query::Rows { db, .. } | Query::LastPage { db, .. } | Query::Structure { db, .. }) => (POSTGRES_CLIENT, Some(db.as_str())),
+            (DbKind::Postgres, Query::Sql { db, sql, write }) => {
+                let client = match (*write, runs_outside_transaction(sql)) {
+                    (false, _) => POSTGRES_CLIENT,
+                    (true, false) => POSTGRES_WRITE_CLIENT,
+                    (true, true) => POSTGRES_ADMIN_CLIENT,
+                };
+                (client, db.as_deref())
+            }
         };
         let env = db.map(|db| format!("-e AWAN_DB={} ", quote(db))).unwrap_or_default();
         Ok(crate::docker::docker_shell(&format!("docker exec -i {env}{} sh -c {}", quote(container), quote(client))))
@@ -249,6 +322,10 @@ impl Request {
                     (DbKind::Postgres, None) => ident(kind, &table.name),
                 };
                 format!("SELECT COUNT(*) FROM {from};")
+            }
+            (Query::Structure { db, table }, _) => {
+                if !valid_name(db) || !valid_name(&table.name) || table.schema.as_deref().is_some_and(|s| !valid_name(s)) { bail!("{}", crate::i18n::tr("Invalid table name", "Nama tabel tidak valid")); }
+                structure_sql(kind, db, table)
             }
             (Query::Sql { sql, write, .. }, _) => {
                 use crate::i18n::tr;
@@ -303,12 +380,14 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
         bail!("{}", if message.is_empty() { crate::i18n::tr("Query failed to run in the container.", "Query gagal dijalankan di container.").to_owned() } else { friendly_error(&message) });
     }
     let text = String::from_utf8_lossy(&output);
-    if let Query::Sql { db, write, .. } = &request.query {
+    if let Query::Sql { db, write, sql } = &request.query {
         let result = match (*write, request.target.kind) {
             (true, DbKind::MySql) => {
                 let affected = text.lines().rev().find(|line| !line.trim().is_empty()).and_then(|line| line.trim().parse::<i64>().ok());
+                // "0 rows" matters for row changes, not for CREATE and friends.
+                let changes_rows = matches!(first_keyword(sql).as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE");
                 SqlResult::Message(match affected {
-                    Some(count) if count > 0 => format!("OK · {count} {}", crate::i18n::tr("row(s) affected (last statement)", "baris terpengaruh (statement terakhir)")),
+                    Some(count) if count > 0 || (count == 0 && changes_rows) => format!("OK · {count} {}", crate::i18n::tr("row(s) affected (last statement)", "baris terpengaruh (statement terakhir)")),
                     _ => "OK".into(),
                 })
             }
@@ -347,6 +426,7 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
             rows.truncate(PAGE);
             Reply::Rows(Rows { db, table, offset, sort, columns: grid.columns, rows, more })
         }
+        Query::Structure { db, table } => Reply::Structure(parse_structure(request.target.kind, db, table, grid.rows)),
         Query::LastPage { db, table, sort } => {
             let count: usize = grid.rows.first()
                 .and_then(|r| r.first().cloned().flatten())
@@ -357,6 +437,160 @@ pub async fn execute(channel: &mut Channel<client::Msg>, request: Request) -> Re
         }
         Query::Sql { .. } => unreachable!("handled above"),
     })
+}
+
+/// One result set for all three lists (an empty set prints no header, so
+/// separate statements couldn't be told apart). Columns: kind, a..g, position.
+fn structure_sql(kind: DbKind, db: &str, table: &Table) -> String {
+    match kind {
+        DbKind::MySql => {
+            let at = format!("TABLE_SCHEMA = {} AND TABLE_NAME = {}", literal(kind, db), literal(kind, &table.name));
+            let text = |column: &str| format!("CONVERT({column} USING utf8mb4)");
+            format!(
+                "SELECT 'c' AS k, {} AS a, {} AS b, {} AS c, {} AS d, {} AS e, {} AS f, {} AS g, ORDINAL_POSITION AS n FROM information_schema.COLUMNS WHERE {at} \
+                 UNION ALL SELECT 'i', {}, {}, {}, NULL, NULL, NULL, NULL, SEQ_IN_INDEX FROM information_schema.STATISTICS WHERE {at} \
+                 UNION ALL SELECT 'f', {}, {}, {}, {}, {}, {}, {}, k.ORDINAL_POSITION \
+                 FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+                 ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND r.TABLE_NAME = k.TABLE_NAME \
+                 WHERE k.TABLE_SCHEMA = {} AND k.TABLE_NAME = {} AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+                 UNION ALL SELECT 'v', {}, NULL, NULL, NULL, NULL, NULL, NULL, 0 \
+                 ORDER BY 1, 9, 2;",
+                text("COLUMN_NAME"), text("COLUMN_TYPE"), text("IS_NULLABLE"), text("COLUMN_DEFAULT"), text("EXTRA"), text("COLUMN_COMMENT"), text("COLLATION_NAME"),
+                text("INDEX_NAME"), text("COLUMN_NAME"), text("NON_UNIQUE"),
+                text("k.CONSTRAINT_NAME"), text("k.COLUMN_NAME"), text("k.REFERENCED_TABLE_SCHEMA"), text("k.REFERENCED_TABLE_NAME"), text("k.REFERENCED_COLUMN_NAME"), text("r.DELETE_RULE"), text("r.UPDATE_RULE"),
+                literal(kind, db), literal(kind, &table.name),
+                text("VERSION()"),
+            )
+        }
+        DbKind::Postgres => {
+            let name = match &table.schema {
+                Some(schema) => format!("{}.{}", ident(kind, schema), ident(kind, &table.name)),
+                None => ident(kind, &table.name),
+            };
+            let oid = format!("{}::regclass", literal(kind, &name));
+            format!(
+                "SELECT 'c' AS k, a.attname::text AS a, format_type(a.atttypid, a.atttypmod) AS b, CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS c, \
+                 CASE WHEN a.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) END AS d, \
+                 CASE WHEN a.attgenerated <> '' THEN 'generated' WHEN a.attidentity <> '' THEN 'identity' WHEN pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval(%' THEN 'serial' END AS e, \
+                 col_description(a.attrelid, a.attnum) AS f, NULL::text AS g, a.attnum::int AS n \
+                 FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                 WHERE a.attrelid = {oid} AND a.attnum > 0 AND NOT a.attisdropped \
+                 UNION ALL SELECT 'i', ic.relname::text, pg_get_indexdef(x.indexrelid, k.ord::int, true), CASE WHEN x.indisunique AND x.indpred IS NULL THEN '0' ELSE '1' END, \
+                 CASE WHEN x.indisprimary THEN 'PRIMARY' END, con.conname::text, NULL, NULL, k.ord::int \
+                 FROM pg_index x JOIN pg_class ic ON ic.oid = x.indexrelid CROSS JOIN LATERAL generate_series(1, x.indnkeyatts::int) AS k(ord) \
+                 LEFT JOIN pg_constraint con ON con.conindid = x.indexrelid AND con.conrelid = x.indrelid AND con.contype IN ('p','u','x') \
+                 WHERE x.indrelid = {oid} \
+                 UNION ALL SELECT 'f', con.conname::text, att.attname::text, rn.nspname::text, rc.relname::text, ratt.attname::text, con.confdeltype::text, con.confupdtype::text, k.ord::int \
+                 FROM pg_constraint con CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(col, ref, ord) \
+                 JOIN pg_attribute att ON att.attrelid = con.conrelid AND att.attnum = k.col \
+                 JOIN pg_class rc ON rc.oid = con.confrelid JOIN pg_namespace rn ON rn.oid = rc.relnamespace \
+                 JOIN pg_attribute ratt ON ratt.attrelid = con.confrelid AND ratt.attnum = k.ref \
+                 WHERE con.conrelid = {oid} AND con.contype = 'f' \
+                 ORDER BY 1, 9, 2;"
+            )
+        }
+    }
+}
+
+/// MariaDB reports a default as a SQL expression already; MySQL reports the
+/// bare value, which has to be quoted again to be put back in a statement.
+fn mysql_default(raw: Option<String>, extra: &str, data_type: &str, mariadb: bool) -> Option<String> {
+    let raw = raw?;
+    if mariadb { return Some(raw); }
+    if raw.to_ascii_uppercase().starts_with("CURRENT_TIMESTAMP") { return Some(raw); }
+    if extra.contains("DEFAULT_GENERATED") { return Some(format!("({raw})")); }
+    if data_type.starts_with("bit") && raw.starts_with("b'") { return Some(raw); }
+    Some(crate::db_sql::value_literal(DbKind::MySql, data_type, &raw))
+}
+
+fn pg_action(code: &str) -> &'static str {
+    match code {
+        "r" => "RESTRICT",
+        "c" => "CASCADE",
+        "n" => "SET NULL",
+        "d" => "SET DEFAULT",
+        _ => "NO ACTION",
+    }
+}
+
+fn parse_structure(kind: DbKind, db: String, table: Table, rows: Vec<Vec<Option<String>>>) -> Structure {
+    let mariadb = rows.iter().any(|row| {
+        row.first().is_some_and(|k| k.as_deref() == Some("v"))
+            && row.get(1).cloned().flatten().is_some_and(|version| version.to_ascii_lowercase().contains("mariadb"))
+    });
+    let mut structure = Structure { db, table, columns: Vec::new(), indexes: Vec::new(), foreign_keys: Vec::new() };
+    for row in rows {
+        let cell = |index: usize| row.get(index).cloned().flatten();
+        let text = |index: usize| cell(index).unwrap_or_default();
+        match text(0).as_str() {
+            "c" => {
+                let (name, data_type, extra) = (text(1), text(2), text(5));
+                let lower = extra.to_ascii_lowercase();
+                let on_update = lower.find("on update ").map(|at| extra[at + "on update ".len()..].to_owned());
+                let default = match kind {
+                    DbKind::MySql => mysql_default(cell(4), &extra, &data_type, mariadb).filter(|value| value != "NULL"),
+                    DbKind::Postgres => cell(4),
+                };
+                structure.columns.push(ColumnInfo {
+                    name,
+                    nullable: text(3) == "YES",
+                    default,
+                    auto_increment: lower.contains("auto_increment") || lower == "identity" || lower == "serial",
+                    // "DEFAULT_GENERATED" is an expression default, not a generated column.
+                    generated: lower == "generated" || lower.contains("virtual generated") || lower.contains("stored generated"),
+                    comment: text(6),
+                    collation: cell(7).filter(|c| !c.is_empty()),
+                    on_update,
+                    data_type,
+                });
+            }
+            "i" => {
+                let (name, mut column) = (text(1), text(2));
+                // PostgreSQL quotes names that need it.
+                if kind == DbKind::Postgres && column.len() > 1 && column.starts_with('"') && column.ends_with('"') {
+                    column = column[1..column.len() - 1].replace("\"\"", "\"");
+                }
+                match structure.indexes.iter_mut().find(|index| index.name == name) {
+                    Some(index) => index.columns.push(column),
+                    None => structure.indexes.push(IndexInfo {
+                        columns: vec![column],
+                        unique: text(3) == "0",
+                        primary: match kind { DbKind::MySql => name == "PRIMARY", DbKind::Postgres => text(4) == "PRIMARY" },
+                        constraint: cell(5).filter(|c| kind == DbKind::Postgres && !c.is_empty()),
+                        name,
+                    }),
+                }
+            }
+            "f" => {
+                let (name, column, referenced_column) = (text(1), text(2), text(5));
+                match structure.foreign_keys.iter_mut().find(|key| key.name == name) {
+                    Some(key) => { key.columns.push(column); key.referenced_columns.push(referenced_column); }
+                    None => {
+                        let action = |index: usize| match kind {
+                            DbKind::MySql => text(index),
+                            DbKind::Postgres => pg_action(&text(index)).to_owned(),
+                        };
+                        // A MariaDB/MySQL key may point into another database.
+                        let schema = match kind {
+                            DbKind::MySql => cell(3).filter(|schema| *schema != structure.db),
+                            DbKind::Postgres => cell(3),
+                        };
+                        structure.foreign_keys.push(ForeignKey {
+                            columns: vec![column],
+                            referenced_columns: vec![referenced_column],
+                            references: Table { schema, name: text(4), view: false, estimate: None },
+                            on_delete: action(6),
+                            on_update: action(7),
+                            name,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    structure.indexes.sort_by(|a, b| b.primary.cmp(&a.primary).then_with(|| a.name.cmp(&b.name)));
+    structure
 }
 
 /// Turns common client errors into a hint the user can act on.
@@ -376,6 +610,9 @@ struct Grid {
     columns: Vec<String>,
     rows: Vec<Vec<Option<String>>>,
 }
+
+/// Whether a value was cut to [`CELL_MAX`] on the way in.
+pub fn is_clipped(value: &str) -> bool { value.len() >= CELL_MAX && value.ends_with('…') }
 
 fn clip(mut value: String) -> String {
     if value.len() > CELL_MAX {
@@ -466,6 +703,7 @@ pub struct State {
     pub offset: usize,
     pub sort: Option<Sort>,
     pub rows: Option<Rows>,
+    pub structure: Option<Structure>,
     pub loading: bool,
     /// Queries waiting for the channel, in order. Only the newest page
     /// request is kept, so clicking through tables doesn't pile up queries.
@@ -483,6 +721,15 @@ pub struct State {
     /// The query on the channel is from the SQL tab, so its error belongs
     /// there rather than in the page's notice.
     pub in_flight_sql: bool,
+    /// Counts successful writes; an open form closes when it grows.
+    pub writes_done: u64,
+    /// Outcome of the last write, until dismissed.
+    pub notice: Option<String>,
+    /// A table to open once a write that creates or renames it succeeded:
+    /// database, schema, name.
+    pub select_after_write: Option<(String, Option<String>, String)>,
+    /// Set by a write until the changed database's table list is back.
+    reload: Option<Option<String>>,
 }
 
 impl State {
@@ -506,8 +753,32 @@ impl State {
         }
     }
 
+    /// The loaded structure, if it is the selected table's.
+    pub fn structure_current(&self) -> Option<&Structure> {
+        let (db, table) = self.selected.as_ref()?;
+        self.structure.as_ref().filter(|structure| structure.db == *db && structure.table.same(table))
+    }
+
+    fn close_table(&mut self) {
+        self.selected = None;
+        self.rows = None;
+        self.structure = None;
+        self.offset = 0;
+        self.sort = None;
+        self.revision += 1;
+    }
+
+    /// The open page and structure, read again.
+    fn open_table_queries(&self) -> Vec<Query> {
+        let Some((db, table)) = self.selected.clone() else { return Vec::new(); };
+        vec![
+            Query::Rows { db: db.clone(), table: table.clone(), offset: self.offset, sort: self.sort.clone() },
+            Query::Structure { db, table },
+        ]
+    }
+
     /// Applies a reply; returns follow-up queries to send (after a write:
-    /// the changed table list and the open page).
+    /// the database list, then the changed tables and the open table).
     pub fn finish(&mut self, result: Result<Reply, String>) -> Vec<Query> {
         self.loading = false;
         let was_sql = std::mem::take(&mut self.in_flight_sql);
@@ -515,23 +786,65 @@ impl State {
         let mut follow_up = Vec::new();
         match result {
             Ok(Reply::Sql { db, write, result }) => {
+                if write {
+                    self.writes_done += 1;
+                    self.notice = match &result { SqlResult::Message(message) => Some(message.clone()), _ => None };
+                    // Anything may have changed: read the lists again.
+                    self.structure = None;
+                    self.reload = Some(db.or_else(|| self.selected.as_ref().map(|(db, _)| db.clone())));
+                    follow_up.push(Query::Databases);
+                }
                 self.sql_result = Some(result);
                 self.sql_error = None;
                 self.sql_revision += 1;
-                // A write can add/drop tables or change rows: re-read them.
-                if write {
-                    let changed = db.or_else(|| self.selected.as_ref().map(|(db, _)| db.clone()));
-                    for db in changed.into_iter().filter(|db| self.expanded.contains(db)) {
-                        follow_up.push(Query::Tables(db));
-                    }
-                    if let Some((db, table)) = self.selected.clone() {
-                        follow_up.push(Query::Rows { db, table, offset: self.offset, sort: self.sort.clone() });
+            }
+            Err(error) if was_sql => {
+                self.select_after_write = None;
+                self.sql_error = Some(error);
+                self.sql_result = None;
+                self.sql_revision += 1;
+            }
+            Ok(Reply::Databases(databases)) => {
+                self.tables.retain(|db, _| databases.contains(db));
+                self.expanded.retain(|db| databases.contains(db));
+                if self.sql_db.as_ref().is_some_and(|db| !databases.contains(db)) { self.sql_db = None; }
+                if self.selected.as_ref().is_some_and(|(db, _)| !databases.contains(db)) { self.close_table(); }
+                match &self.reload {
+                    Some(Some(db)) if databases.contains(db) => follow_up.push(Query::Tables(db.clone())),
+                    Some(_) => { self.reload = None; follow_up.extend(self.open_table_queries()); }
+                    None => {}
+                }
+                self.databases = Some(databases);
+                self.error = None;
+            }
+            Ok(Reply::Tables { db, tables }) => {
+                let reloading = self.reload.as_ref().is_some_and(|changed| changed.as_ref() == Some(&db));
+                if reloading {
+                    self.reload = None;
+                    if self.select_after_write.as_ref().is_some_and(|(wanted, ..)| *wanted == db) {
+                        if let Some((_, schema, name)) = self.select_after_write.take() {
+                            if let Some(table) = tables.iter().find(|t| t.schema == schema && t.name == name) {
+                                self.close_table();
+                                self.selected = Some((db.clone(), table.clone()));
+                                self.expanded.insert(db.clone());
+                                self.sql_db = Some(db.clone());
+                            }
+                        }
+                    } else if let Some((open_db, open)) = self.selected.clone() {
+                        // Dropped or renamed by the write.
+                        if open_db == db && !tables.iter().any(|t| t.same(&open)) { self.close_table(); }
                     }
                 }
+                self.tables.insert(db, tables);
+                if reloading { follow_up.extend(self.open_table_queries()); }
+                self.error = None;
             }
-            Err(error) if was_sql => { self.sql_error = Some(error); self.sql_result = None; self.sql_revision += 1; }
-            Ok(Reply::Databases(databases)) => { self.databases = Some(databases); self.error = None; }
-            Ok(Reply::Tables { db, tables }) => { self.tables.insert(db, tables); self.error = None; }
+            Ok(Reply::Structure(structure)) => {
+                if self.selected.as_ref().is_some_and(|(db, table)| structure.db == *db && structure.table.same(table)) {
+                    self.structure = Some(structure);
+                    self.error = None;
+                }
+            }
             Ok(Reply::LastPage { db, table, offset, sort, count }) => {
                 if let Some(list) = self.tables.get_mut(&db) {
                     if let Some(t) = list.iter_mut().find(|t| t.same(&table)) {
@@ -545,7 +858,11 @@ impl State {
             Ok(Reply::Rows(rows)) => {
                 // A page for a table the user has since left is dropped.
                 let wanted = self.selected.as_ref().is_some_and(|(db, table)| rows.db == *db && rows.table.same(table));
-                if wanted {
+                if wanted && rows.rows.is_empty() && rows.offset > 0 {
+                    // Rows were deleted: start again from the first page.
+                    self.offset = 0;
+                    follow_up.push(Query::Rows { db: rows.db, table: rows.table, offset: 0, sort: rows.sort });
+                } else if wanted {
                     self.offset = rows.offset;
                     self.sort = rows.sort.clone();
                     self.rows = Some(rows);

@@ -205,6 +205,11 @@ impl SshPool {
         .context("SSH handshake timed out")??;
 
         let auth = async {
+            // Same as the desktop session: "none" first for token-username gateways.
+            let none = session.authenticate_none(&host.user).await?;
+            if none.success() {
+                return Ok(none);
+            }
             if host.key_auth {
                 let key_path = login.key_path.clone();
                 let passphrase = login.secret.clone();

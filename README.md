@@ -15,10 +15,11 @@ A **native Rust** desktop application to connect to and manage Linux servers ove
 - **Host key verification**: new hosts prompt with their SHA-256 fingerprint for verification; changed host keys are rejected.
 - **Saved logins** in Windows Credential Manager or the Linux desktop keyring (GNOME Keyring / KWallet via Secret Service), never in plaintext files, strictly one profile per IP address. Failed sign-ins never overwrite existing saved logins.
 - Multi-host support: multiple hosts can remain connected concurrently; the sidebar displays each active host and its navigation tabs.
+- **Import from SSH config**: add the hosts listed in `~/.ssh/config` (alias, address, port, user, key path).
 
 ### Summary
 
-Server identity (hostname, OS, kernel, uptime), real-time CPU, RAM, and disk usage, plus confirmed **Update System**, **Reboot**, and **Shutdown** actions.
+Server identity (hostname, OS, kernel, uptime), real-time CPU, RAM, and disk usage, plus confirmed **Update System**, **Reboot**, and **Shutdown** actions. **Disk usage analysis** drills into the largest folders and files of a mounted disk.
 
 ### Terminal
 
@@ -30,6 +31,8 @@ Server identity (hostname, OS, kernel, uptime), real-time CPU, RAM, and disk usa
 - Hierarchical **remote folder Explorer**; click blank space to return focus to the Home folder.
 - Create files/folders, **import** local files or folders (up to 25 MiB per file), copy, paste, rename, **move** (destination picker), delete, and **chmod** (Owner/Group/Other × Read/Write/Execute grid, presets, recursive).
 - Text editor with syntax highlighting, dirty buffer tracking, and conflict detection before saving.
+- Open up to 12 files in **tabs**, each keeping its own draft and undo history. Shortcuts: Ctrl+S save, Ctrl+W close tab, Ctrl+Tab next tab.
+- **Download** a file, or a folder as `.tar.gz`, to your computer from the Explorer's right-click menu.
 - **Markdown preview** for `.md` files.
 - **Git integration**: clone repositories, SSH Git sign-in guide (GitHub/GitLab) displaying current username, and Status/Pull/Push for repository folders.
 - Open folder directly in terminal, and run `docker compose up -d --build` directly from Compose files.
@@ -47,12 +50,34 @@ Server identity (hostname, OS, kernel, uptime), real-time CPU, RAM, and disk usa
 Accessed directly from the table action button on any database container on the Docker page.
 
 - Left pane: hierarchical tree of **databases → tables** with estimated row counts.
-- Right pane, **Data** tab: virtualized table view (resizable columns, Shift + scroll for horizontal scrolling) with 100-row pagination.
-- **SQL** tab: query editor with templates (SELECT, CREATE TABLE, INSERT, UPDATE, DELETE). SELECT queries run in a read-only transaction; **DDL/DML operations always prompt for confirmation**, with distinct warnings for DROP/TRUNCATE/DELETE/ALTER. On PostgreSQL, queries execute inside a single transaction.
+- **Data** tab: virtualized table view (resizable columns, Shift + scroll for horizontal scrolling) with 100-row pagination and column sorting.
+- **Structure** tab: columns, indexes, and foreign keys of the selected table.
+- **SQL** tab: query editor with templates. SELECT, SHOW, and EXPLAIN run in a read-only session.
+- **Read-only by default.** Switching to **Edit mode** adds forms for:
+  - creating and dropping databases, tables, and views; renaming and truncating tables;
+  - adding, changing, and dropping columns, indexes, primary keys, and foreign keys;
+  - inserting, editing, duplicating, and deleting rows (editing and deleting need a primary key or unique index).
+- Every form shows the SQL before it runs. Deleting anything asks for confirmation, and dropping a database or table asks you to type its name.
 
 ### Firewall
 
-Status of UFW/firewalld, currently listening ports, and add/delete port rules with confirmations and warnings if a change might cut off the active SSH connection.
+Status of UFW/firewalld and add/delete port rules with confirmations and warnings if a change might cut off the active SSH connection.
+
+### Services, Processes, and Ports
+
+- **Services**: systemd units with search and filters; start, stop, restart, enable/disable at boot, and jump to a unit's log.
+- **Processes**: CPU and RAM per process, sortable and searchable; end or force kill.
+- **Ports**: listening TCP/UDP ports with bind address and owning process, plus **SSH tunnels** that bring a server port to `127.0.0.1` on your computer.
+
+### Logs, Schedules, and Security
+
+- **Logs**: system journal (all, errors, sign-ins, kernel, one service) and files under `/var/log`, with a line filter.
+- **Schedules**: add, pause, and delete the account's cron jobs; view root/system cron and systemd timers.
+- **Security**: checklist (SSH sign-in settings, firewall, Fail2ban, automatic updates, pending reboot, extra root accounts, failed sign-ins), authorized SSH keys, accounts that can sign in, and sign-in history.
+
+### Snippets
+
+Commands you use often, saved on your computer (plain text, no secrets) and run in the active host's terminal.
 
 ### Applications
 
@@ -80,7 +105,8 @@ Dark/light theme toggle, interface language switcher (**English / Indonesia**) w
 **Server**
 
 - Linux server accessible via SSH.
-- **Python 3** for Summary, Firewall, and remote filesystem helper routines.
+- **Python 3** for Summary, Firewall, the management pages, and remote filesystem helper routines.
+- **systemd** for the Services and Logs pages (log files under `/var/log` work without it).
 - **Docker** (and Docker Compose) for Docker management; `mariadb`/`mysql` client or `psql` inside database containers for the Database Browser and database dumps.
 - APT or DNF for the Applications page. Root-level operations use `sudo`.
 
@@ -140,6 +166,9 @@ sudo apt install ./target/debian/awan-host-manager_*.deb
 | `src/terminal_widget.rs`                  | Terminal rendering widget (grid rendering, keyboard handling, copy/paste).                       |
 | `src/host_store.rs`                       | Address normalization and credential storage via Windows Credential Manager / Secret Service.    |
 | `src/live.rs`, `src/live_remote.py`       | Live Summary and Firewall telemetry gathering and remote actions.                               |
+| `src/system.rs`, `src/system_remote.py`   | Services, processes, ports, logs, schedules, security, and disk usage: reads and actions.       |
+| `src/app/`                                | UI of the server management pages, snippets, downloads, and host import.                        |
+| `src/snippets.rs`, `src/ssh_config.rs`    | Saved commands, and reading hosts from the OpenSSH client config.                                |
 | `src/remote_file.rs`                      | Remote file read/write with revision tracking and atomic writes.                                 |
 | `src/remote_directory.rs`, `.py`          | Remote folder directory listing helper.                                                          |
 | `src/remote_fs.rs`                        | File manager operations: create, delete, rename, copy, upload, chmod.                            |
@@ -148,6 +177,7 @@ sudo apt install ./target/debian/awan-host-manager_*.deb
 | `src/docker.rs`                           | Container inspection, CPU/RAM telemetry, and container lifecycle actions.                       |
 | `src/docker_access.rs`                    | Docker permission check (`docker` group membership).                                             |
 | `src/docker_db.rs`                        | In-container database query engine for Database Browser.                                         |
+| `src/db_sql.rs`                           | SQL builders behind the Database Browser forms (DDL and row changes).                            |
 | `build.rs`                                | 8 MB main thread stack configuration, application icons, and Windows version metadata.          |
 | `packaging/linux/`                        | Desktop entry (`.desktop`) configuration for `.deb` package generation.                          |
 

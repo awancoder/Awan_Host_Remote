@@ -168,6 +168,9 @@ pub enum Action {
     VolumeRemove(String),
     /// Volumes no container uses (Docker 23+: anonymous volumes only).
     VolumePrune,
+    /// Every build cache entry no running build uses; images, containers, and
+    /// volumes are untouched.
+    BuildCachePrune,
 }
 
 fn quote(value: &str) -> String { format!("'{}'", value.replace('\'', "'\"'\"'")) }
@@ -219,6 +222,7 @@ impl Action {
             Self::VolumeCreate(name) => format!("docker volume create {name}"),
             Self::VolumeRemove(name) => format!("docker volume rm {name}"),
             Self::VolumePrune => "docker volume prune -f".into(),
+            Self::BuildCachePrune => "docker builder prune -a -f".into(),
         }
     }
 
@@ -230,7 +234,8 @@ impl Action {
     /// asks before running it.
     pub fn disruptive(&self) -> bool {
         matches!(self, Self::Restart(_) | Self::Stop(_) | Self::ComposeUp { .. } | Self::ComposeDown(_)
-            | Self::ImageRemove(_) | Self::ImagePrune { .. } | Self::ContainerRemove(_) | Self::VolumeRemove(_) | Self::VolumePrune)
+            | Self::ImageRemove(_) | Self::ImagePrune { .. } | Self::ContainerRemove(_) | Self::VolumeRemove(_) | Self::VolumePrune
+            | Self::BuildCachePrune)
     }
 
     /// The shell command, built only from validated values; run on its own
@@ -329,6 +334,7 @@ impl Action {
                 format!("docker volume {verb} {}", quote(name))
             }
             Self::VolumePrune => "docker volume prune -f".into(),
+            Self::BuildCachePrune => "docker builder prune -a -f".into(),
         };
         Ok(docker_shell(&format!("exec 2>&1; {script}")))
     }
@@ -544,8 +550,6 @@ impl Volume {
 /// One row of `docker system df`.
 #[derive(Clone)]
 pub struct DiskUsage {
-    pub total: String,
-    pub active: String,
     pub size: String,
     /// e.g. "1.2GB (45%)".
     pub reclaimable: String,
@@ -557,6 +561,7 @@ pub struct Resources {
     pub volumes: Vec<Volume>,
     pub image_disk: Option<DiskUsage>,
     pub volume_disk: Option<DiskUsage>,
+    pub build_cache_disk: Option<DiskUsage>,
 }
 
 /// Images, volumes, which containers use them, and disk usage. `system df`
@@ -602,11 +607,12 @@ pub async fn resources(channel: &mut Channel<client::Msg>) -> Result<Resources> 
                 (*image).to_owned(),
                 volumes.split(',').filter(|volume| !volume.is_empty()).map(str::to_owned).collect(),
             )),
-            ("df", [kind, total, active, size, reclaimable]) => {
-                let usage = DiskUsage { total: (*total).into(), active: (*active).into(), size: (*size).into(), reclaimable: (*reclaimable).into() };
+            ("df", [kind, _total, _active, size, reclaimable]) => {
+                let usage = DiskUsage { size: (*size).into(), reclaimable: (*reclaimable).into() };
                 match *kind {
                     "Images" => resources.image_disk = Some(usage),
                     "Local Volumes" => resources.volume_disk = Some(usage),
+                    "Build Cache" => resources.build_cache_disk = Some(usage),
                     _ => {}
                 }
             }

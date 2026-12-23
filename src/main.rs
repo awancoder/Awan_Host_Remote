@@ -4,6 +4,7 @@ mod app;
 mod caddy;
 mod docker;
 mod docker_access;
+mod db_sql;
 mod docker_db;
 mod git_auth;
 mod i18n;
@@ -18,6 +19,9 @@ mod live;
 mod ssh;
 mod stalwart;
 mod system_update;
+mod system;
+mod snippets;
+mod ssh_config;
 mod terminal;
 mod terminal_widget;
 
@@ -41,6 +45,7 @@ impl gpui_kit::AssetSource for AppAssets {
         match path {
             "flags/id.svg" => Ok(Some(std::borrow::Cow::Borrowed(i18n::FLAG_ID_SVG.as_bytes()))),
             "flags/en.svg" | "flags/gb.svg" => Ok(Some(std::borrow::Cow::Borrowed(i18n::FLAG_EN_SVG.as_bytes()))),
+            "brand/icon.png" => Ok(Some(std::borrow::Cow::Borrowed(include_bytes!("../assets/icon-brand.png")))),
             _ => gpui_kit::assets::AllAssets.load(path),
         }
     }
@@ -49,6 +54,7 @@ impl gpui_kit::AssetSource for AppAssets {
         let mut list = gpui_kit::assets::AllAssets.list(path)?;
         list.push("flags/id.svg".into());
         list.push("flags/en.svg".into());
+        list.push("brand/icon.png".into());
         Ok(list)
     }
 }

@@ -1,59 +1,7 @@
-# Executed only on the connected Linux host. No installation or persistent agent.
 import calendar
-import os
 import platform
 import re
-import selectors
 import shutil
-import signal
-import subprocess
-import sys
-import time
-
-LIMIT = 2 * 1024 * 1024
-rows = []
-ID_LANG = os.environ.get('AWAN_LANG') == 'id'
-
-def tr(en, id_s):
-    return id_s if ID_LANG else en
-
-def run(args, env=None):
-    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, env=env, start_new_session=True)
-    output, errors = bytearray(), bytearray()
-    selector = selectors.DefaultSelector()
-    selector.register(process.stdout, selectors.EVENT_READ, output)
-    selector.register(process.stderr, selectors.EVENT_READ, errors)
-    deadline = time.monotonic() + 15
-    try:
-        while selector.get_map():
-            if time.monotonic() > deadline:
-                raise ValueError(tr('Server command exceeded the 15-second limit.', 'Perintah server melewati batas 15 detik.'))
-            for key, _ in selector.select(0.2):
-                block = os.read(key.fileobj.fileno(), 8192)
-                if not block:
-                    selector.unregister(key.fileobj)
-                else:
-                    key.data.extend(block)
-                    if len(output) + len(errors) > LIMIT:
-                        raise ValueError(tr('Output exceeded 2 MiB. Narrow down the data selection.', 'Output melebihi 2 MiB. Persempit pilihan data.'))
-        code = process.wait(timeout=max(0.1, deadline - time.monotonic()))
-        if code:
-            raise ValueError(errors[:8192].decode('utf-8', 'replace') or tr('Command failed: exit ', 'Perintah gagal: exit ') + str(code))
-        return output.decode('utf-8')
-    finally:
-        selector.close()
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-        process.stdout.close()
-        process.stderr.close()
-
-def root_command(args):
-    return args if os.geteuid() == 0 else ['sudo', '-n', '--'] + args
-
-def add(key, value):
-    rows.append([key, str(value)])
 
 def cpu_sample():
     with open('/proc/stat') as source:
@@ -99,15 +47,16 @@ def summary():
     except OSError as error:
         add('os', str(error))
     try:
-        model = None
+        # x86 lists a numeric `model` before `model name`, so the name is
+        # preferred over whichever line comes first.
+        found = {}
         with open('/proc/cpuinfo') as source:
             for line in source:
-                if ':' not in line:
-                    continue
-                key, _, value = line.partition(':')
-                if key.strip().lower() in ('model name', 'hardware', 'model', 'cpu model'):
-                    model = value.strip()
-                    break
+                key, separator, value = line.partition(':')
+                if separator and value.strip():
+                    found.setdefault(key.strip().lower(), value.strip())
+        model = next((found[key] for key in ('model name', 'cpu model', 'hardware', 'model')
+                      if key in found and not found[key].isdigit()), None)
         add('cpu_model', model or tr('Not available', 'Tidak tersedia'))
     except OSError as error:
         add('cpu_model_error', str(error))
@@ -134,6 +83,7 @@ def summary():
         disk = shutil.disk_usage('/')
         add('disk_total', disk.total)
         add('disk_used', disk.used)
+        add('disk_free', disk.free)
     except OSError as error:
         add('disk_error', str(error))
     try:
@@ -347,7 +297,12 @@ def history(seconds):
 
 def ports():
     try:
-        output = run(['ss', '-H', '-lntu', '-p'])
+        # Process names of other accounts' sockets are only visible to root.
+        ss = shutil.which('ss', path=SEARCH_PATH) or 'ss'
+        try:
+            output = run(privileged([ss, '-H', '-lntu', '-p']))
+        except (OSError, ValueError):
+            output = run([ss, '-H', '-lntu', '-p'])
         for line in output.splitlines():
             fields = line.split(None, 6)
             if len(fields) >= 6:
@@ -357,8 +312,10 @@ def ports():
     found = False
     for name, command in [('ufw', ['ufw', 'status', 'numbered']),
                           ('firewalld', ['firewall-cmd', '--list-all'])]:
-        if not shutil.which(command[0]):
+        binary = shutil.which(command[0], path=SEARCH_PATH)
+        if not binary:
             continue
+        command = [binary] + command[1:]
         found = True
         try:
             output = run(root_command(command))
@@ -368,22 +325,8 @@ def ports():
     if not found:
         add('firewall_error', tr('Neither UFW nor firewalld was found; access status cannot be inferred from sockets.', 'UFW atau firewalld tidak ditemukan; status akses tidak dapat disimpulkan dari socket.'))
 
-try:
-    raw = sys.stdin.buffer.read(100000)
-    lines = raw.decode('ascii').splitlines()
-    kind = lines[0]
-    fields = [bytes.fromhex(line).decode('utf-8') for line in lines[1:]]
-    os.environ['LC_ALL'] = 'C'
-    if kind == 'summary': summary()
-    elif kind == 'ports': ports()
-    elif kind == 'history': history(int(fields[0]) if fields else 0)
-    else: raise ValueError('Jenis pembacaan tidak dikenal.')
-    if len(rows) > 5000 or any(len(row) > 256 for row in rows):
-        raise ValueError('Hasil melebihi batas tabel.')
-    output = 'AWAN_LIVE_V1\n' + ''.join('\t'.join(str(cell).encode().hex() for cell in row) + '\n' for row in rows) + 'END\n'
-    if len(output) > LIMIT:
-        raise ValueError('Hasil melebihi 2 MiB. Persempit pilihan data.')
-    sys.stdout.write(output)
-except Exception as error:
-    print('[Awan] ' + str(error), file=sys.stderr)
-    sys.exit(1)
+HANDLERS = {
+    'summary': lambda fields: summary(),
+    'ports': lambda fields: ports(),
+    'history': lambda fields: history(int(fields[0]) if fields else 0),
+}

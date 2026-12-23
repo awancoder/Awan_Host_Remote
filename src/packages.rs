@@ -67,6 +67,8 @@ pub enum Maintenance {
     Install(Software),
     Remove(String),
     Server(crate::live::Action),
+    /// A change made from the Services, Processes, Schedules, or Security page.
+    System(crate::system::Action),
     /// `git clone <url>` into `<parent>/<dir>` on the server.
     GitClone { url: String, parent: String, dir: String },
     /// Nginx reverse proxy `domain` → `127.0.0.1:port`, optionally with a
@@ -87,6 +89,7 @@ impl Maintenance {
             Self::Install(app) => format!("Install {}", app.name()),
             Self::Remove(package) => format!("Uninstall {package}"),
             Self::Server(action) => action.title(),
+            Self::System(action) => action.title(),
             // The URL is left out on purpose: it may embed a token.
             Self::GitClone { dir, .. } => format!("Git clone {dir}"),
             Self::NginxSite { domain, .. } => format!("Setup Nginx {domain}"),
@@ -101,6 +104,7 @@ impl Maintenance {
             Self::OsUpgrade => Ok(crate::system_update::os_upgrade_command()),
             Self::FixPackages => Ok(crate::system_update::fix_packages_command()),
             Self::Server(action) => action.command(),
+            Self::System(action) => action.command(),
             Self::GitClone { url, parent, dir } => {
                 if !valid_git_url(url) { bail!("{}", tr("Invalid repository URL", "URL repository tidak valid")); }
                 if !parent.starts_with('/') || parent.len() > 4096 || parent.chars().any(char::is_control) { bail!("{}", tr("Invalid destination folder", "Folder tujuan tidak valid")); }
