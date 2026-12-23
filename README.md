@@ -32,6 +32,7 @@ Server identity (hostname, OS, kernel, uptime), real-time CPU, RAM, and disk usa
 - Create files/folders, **import** local files or folders (up to 25 MiB per file), copy, paste, rename, **move** (destination picker), delete, and **chmod** (Owner/Group/Other × Read/Write/Execute grid, presets, recursive).
 - Text editor with syntax highlighting, dirty buffer tracking, and conflict detection before saving.
 - Open up to 12 files in **tabs**, each keeping its own draft and undo history. Shortcuts: Ctrl+S save, Ctrl+W close tab, Ctrl+Tab next tab.
+- **Tab characters are preserved**: they are shown as 4 spaces and saved as tabs, so Makefiles and tab-indented code stay intact.
 - **Download** a file, or a folder as `.tar.gz`, to your computer from the Explorer's right-click menu.
 - **Markdown preview** for `.md` files.
 - **Git integration**: clone repositories, SSH Git sign-in guide (GitHub/GitLab) displaying current username, and Status/Pull/Push for repository folders.
@@ -170,6 +171,7 @@ sudo apt install ./target/debian/awan-host-manager_*.deb
 | `src/app/`                                | UI of the server management pages, snippets, downloads, and host import.                        |
 | `src/snippets.rs`, `src/ssh_config.rs`    | Saved commands, and reading hosts from the OpenSSH client config.                                |
 | `src/remote_file.rs`                      | Remote file read/write with revision tracking and atomic writes.                                 |
+| `src/tab_text.rs`                         | Shows tabs as spaces in the File Editor and puts them back on save.                              |
 | `src/remote_directory.rs`, `.py`          | Remote folder directory listing helper.                                                          |
 | `src/remote_fs.rs`                        | File manager operations: create, delete, rename, copy, upload, chmod.                            |
 | `src/git_auth.rs`                         | Git SSH authentication assistant.                                                                |

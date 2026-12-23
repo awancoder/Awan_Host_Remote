@@ -32,6 +32,7 @@ Identitas server (hostname, OS, kernel, uptime), pemakaian CPU, RAM, dan disk, s
 - Buat file/folder, **import** file atau folder dari komputer (maks. 25 MiB per file), salin, tempel, ganti nama, **pindahkan** (pemilih folder tujuan), hapus, dan **chmod** (grid Pemilik/Grup/Lainnya × Baca/Tulis/Eksekusi, preset, rekursif).
 - Editor teks dengan syntax highlighting, status tersimpan/belum, dan pemeriksaan konflik sebelum menyimpan.
 - Buka sampai 12 file sekaligus dalam **tab**, masing-masing menyimpan draft dan riwayat undo sendiri. Pintasan: Ctrl+S simpan, Ctrl+W tutup tab, Ctrl+Tab tab berikutnya.
+- **Karakter tab dipertahankan**: ditampilkan sebagai 4 spasi dan disimpan kembali sebagai tab, sehingga Makefile dan kode berindentasi tab tetap utuh.
 - **Preview Markdown** untuk file `.md`.
 - **Git**: clone repository, panduan login Git via SSH (GitHub/GitLab) yang menampilkan username, serta Status/Pull/Push pada folder repository.
 - Buka folder di terminal, dan jalankan `docker compose up -d --build` langsung dari file compose.
@@ -170,6 +171,7 @@ sudo apt install ./target/debian/awan-host-manager_*.deb
 | `src/app/`                                | UI halaman pengelolaan server, snippets, unduhan, dan impor host.                                 |
 | `src/snippets.rs`, `src/ssh_config.rs`    | Perintah tersimpan, dan pembacaan host dari konfigurasi klien OpenSSH.                            |
 | `src/remote_file.rs`                      | Baca/simpan file remote dengan pemeriksaan revisi dan penulisan atomik.                          |
+| `src/tab_text.rs`                         | Menampilkan tab sebagai spasi di File Editor dan mengembalikannya saat disimpan.                 |
 | `src/remote_directory.rs`, `.py`          | Daftar isi folder remote.                                                                        |
 | `src/remote_fs.rs`                        | Operasi file manager: buat, hapus, ganti nama, salin, unggah, chmod.                             |
 | `src/git_auth.rs`                         | Panduan login Git via SSH.                                                                       |

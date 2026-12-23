@@ -2,6 +2,18 @@
 
 Notes for versions before 0.1.4 are on the [releases page](https://github.com/awancoder/Awan_Host_Remote/releases).
 
+## [0.1.5] - 2026-12-23
+
+### Fixed
+- The File Editor no longer turns tabs into spaces when saving. Tabs are still shown as 4 spaces, lines you do not touch are written exactly as they were, and in tab-indented files (including Makefiles) new and edited lines are indented with tabs.
+- The File Editor's Copy button keeps the tabs.
+
+### Known issues
+- Tabs in the middle of a line are kept for the parts you do not change. A line that is new or completely rewritten (such as a row added to a tab-separated file) gets spaces there.
+- Because tabs are shown as spaces, you cannot deliberately replace a tab with spaces in the File Editor.
+- Text you select and copy inside the editor has spaces; the Copy button copies the whole file with its tabs.
+- On Windows, tabs you paste into the File Editor are drawn with no width until you reopen the file, although they are saved correctly. The Caddy raw editor draws all tabs this way.
+
 ## [0.1.4] - 2026-12-23
 
 ### Added

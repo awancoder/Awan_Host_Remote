@@ -1,6 +1,7 @@
 //! Files open in the File Editor: one tab each, with its own draft, cursor and
 //! undo history.
 use super::*;
+use crate::tab_text::{TAB_WIDTH, TabText};
 use gpui_kit::component::input::{EditorState, TabSize};
 use gpui_kit::component::tooltip::Tooltip;
 
@@ -16,8 +17,8 @@ pub(super) struct EditorDoc {
     pub(super) original: String,
     /// `None` after a failed save: the file has to be reloaded before saving.
     pub(super) revision: Option<String>,
-    /// The file had tabs, which are shown (and will be saved) as spaces.
-    pub(super) tabs_converted: bool,
+    /// Set when the file's tabs are shown as spaces and put back on save.
+    pub(super) tabs: Option<TabText>,
     /// Markdown files: show the rendered preview instead of the text editor.
     pub(super) preview: bool,
 }
@@ -30,6 +31,15 @@ impl EditorDoc {
     /// Compares in place, so checking every tab copies no file content.
     pub(super) fn dirty(&self, cx: &App) -> bool {
         self.text.read(cx).text() != self.original.as_str()
+    }
+
+    /// The draft as it is written to a file, tabs included.
+    pub(super) fn content(&self, cx: &App) -> String {
+        let draft = self.text.read(cx).value();
+        match &self.tabs {
+            Some(tabs) => tabs.restore(&draft),
+            None => draft.to_string(),
+        }
     }
 }
 
@@ -45,7 +55,9 @@ pub(super) struct PendingRead {
 pub(super) struct PendingSave {
     pub(super) host: String,
     path: String,
+    /// The draft as shown, and as sent.
     text: String,
+    content: String,
 }
 
 impl AwanApp {
@@ -168,9 +180,13 @@ impl AwanApp {
         }
         let language = language_for_path(&path);
         let fallback_indent = default_indent(&path);
-        let tabs_converted = text.contains('\t');
-        let display_text = if tabs_converted { text.replace('\t', &" ".repeat(fallback_indent)) } else { text };
-        let tab_size = detect_indent_size(&display_text, fallback_indent);
+        let tabs = TabText::new(&path, &text);
+        let display_text = match &tabs { Some(tabs) => tabs.shown(), None => text };
+        // In a tab-indented file the Tab key inserts exactly one saved tab.
+        let tab_size = match &tabs {
+            Some(tabs) if tabs.indents() => TAB_WIDTH,
+            _ => detect_indent_size(&display_text, fallback_indent),
+        };
         let index = match open {
             Some(index) => index,
             None => {
@@ -181,7 +197,7 @@ impl AwanApp {
                     text: state,
                     original: String::new(),
                     revision: None,
-                    tabs_converted: false,
+                    tabs: None,
                     preview: false,
                 });
                 self.editor_docs.len() - 1
@@ -190,7 +206,7 @@ impl AwanApp {
         let doc = &mut self.editor_docs[index];
         doc.original = display_text.clone();
         doc.revision = Some(revision);
-        doc.tabs_converted = tabs_converted;
+        doc.tabs = tabs;
         doc.text.update(cx, |state, cx| {
             state.set_value(display_text, window, cx);
             state.set_highlighter(language, cx);
@@ -207,14 +223,22 @@ impl AwanApp {
         let Some(doc) = self.active_doc() else { return false; };
         if doc.revision.is_none() || !self.terminal().connected || self.terminal().file_busy { return false; }
         if self.editor_host_string().as_deref() != Some(doc.host.as_str()) { return false; }
-        doc.dirty(cx) && doc.text.read(cx).text().len() <= crate::remote_file::MAX_BYTES
+        // With tabs the draft is longer than the file; `save_draft` checks it.
+        doc.dirty(cx) && (doc.tabs.is_some() || doc.text.read(cx).text().len() <= crate::remote_file::MAX_BYTES)
     }
 
     pub(super) fn save_draft(&mut self, cx: &mut Context<Self>) {
         let Some(doc) = self.active_doc() else { return; };
         let Some(revision) = doc.revision.clone() else { return; };
-        let save = PendingSave { host: doc.host.clone(), path: doc.path.clone(), text: doc.text.read(cx).value().to_string() };
-        let request = crate::remote_file::Request::Save { path: save.path.clone(), revision, text: save.text.clone() };
+        let save = PendingSave { host: doc.host.clone(), path: doc.path.clone(), text: doc.text.read(cx).value().to_string(), content: doc.content(cx) };
+        // Refused here, so the draft keeps its revision and stays saveable.
+        if save.content.len() > crate::remote_file::MAX_BYTES {
+            self.editor_message = Some(self.t().editor_oversized_warning.into());
+            self.editor_failed = true;
+            cx.notify();
+            return;
+        }
+        let request = crate::remote_file::Request::Save { path: save.path.clone(), revision, text: save.content.clone() };
         match self.terminal_mut().request_file(request) {
             Ok(()) => { self.editor_save = Some(save); self.editor_message = None; }
             Err(error) => { self.editor_message = Some(error); self.editor_failed = true; }
@@ -229,7 +253,7 @@ impl AwanApp {
         // stays marked as unsaved.
         doc.original = save.text;
         doc.revision = Some(revision);
-        doc.tabs_converted = false;
+        if let Some(tabs) = &mut doc.tabs { tabs.saved(save.content); }
     }
 
     /// Marks the tab whose save failed and returns the message to show.

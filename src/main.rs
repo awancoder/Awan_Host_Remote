@@ -20,6 +20,7 @@ mod ssh;
 mod stalwart;
 mod system_update;
 mod system;
+mod tab_text;
 mod snippets;
 mod ssh_config;
 mod terminal;

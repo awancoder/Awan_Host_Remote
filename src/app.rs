@@ -6453,8 +6453,7 @@ impl AwanApp {
             .child(Button::new("editor-copy").small().ghost().icon(Lucide::Copy).tooltip(t.editor_copy)
                 .on_click(cx.listener(|this, _, _, cx| {
                     let Some(doc) = this.active_doc() else { return; };
-                    let text = doc.text.read(cx).value().to_string();
-                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(doc.content(cx)));
                 })))
             .child(Button::new("editor-download").small().ghost().icon(Lucide::Download).tooltip(download_tip)
                 .disabled(!(online && same_host))
@@ -6478,7 +6477,7 @@ impl AwanApp {
         let mut warnings: Vec<&'static str> = Vec::new();
         if !same_host { warnings.push(t.editor_wrong_host_warning); }
         if doc.revision.is_none() { warnings.push(t.editor_no_revision_warning); }
-        if current_text.len() > crate::remote_file::MAX_BYTES { warnings.push(t.editor_oversized_warning); }
+        if doc.tabs.is_none() && current_text.len() > crate::remote_file::MAX_BYTES { warnings.push(t.editor_oversized_warning); }
         let notices = (error.is_some() || !warnings.is_empty()).then(|| {
             let red = cx.theme().red;
             let yellow = cx.theme().yellow;
@@ -6624,26 +6623,30 @@ impl AwanApp {
 
         let mut right = h_flex().flex_shrink_0().items_center().gap_3();
         if let Some((doc, text)) = file {
-            if doc.tabs_converted {
-                let tip = i18n::tr_lang(
-                    lang,
-                    "This file uses tabs. They are shown as spaces, and saving writes spaces (this breaks Makefiles).",
-                    "File ini memakai tab. Tab ditampilkan sebagai spasi, dan saat disimpan ikut menjadi spasi (merusak Makefile).",
-                );
-                right = right.child(
-                    div().id("editor-tabs-note").font_bold().text_color(theme.yellow)
-                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
-                        .child(i18n::tr_lang(lang, "Tabs → spaces", "Tab → spasi")),
-                );
-            }
             let cursor = doc.text.read(cx).cursor_position();
             right = right.child(format!("Ln {}, Col {}", cursor.line + 1, cursor.character + 1));
             if roomy {
-                let indent = detect_indent_size(&doc.original, default_indent(&doc.path));
+                let indent = match &doc.tabs {
+                    Some(tabs) if tabs.indents() => {
+                        let tip = i18n::tr_lang(
+                            lang,
+                            "Tabs are shown as spaces and saved as tabs.",
+                            "Tab ditampilkan sebagai spasi dan disimpan sebagai tab.",
+                        );
+                        div().id("editor-tabs-note")
+                            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+                            .child(format!("Tab: {}", crate::tab_text::TAB_WIDTH))
+                            .into_any_element()
+                    }
+                    _ => div().child(format!("{}: {}", i18n::tr_lang(lang, "Spaces", "Spasi"), detect_indent_size(&doc.original, default_indent(&doc.path))))
+                        .into_any_element(),
+                };
+                // With tabs the draft is longer than the file, so the size is the server copy's.
+                let size = doc.tabs.as_ref().map_or(text.len(), |tabs| tabs.saved_len());
                 right = right
                     .child(format!("{} {}", text.split('\n').count(), i18n::tr_lang(lang, "lines", "baris")))
-                    .child(i18n::byte_count(lang, text.len()))
-                    .child(format!("{}: {indent}", i18n::tr_lang(lang, "Spaces", "Spasi")))
+                    .child(i18n::byte_count(lang, size))
+                    .child(indent)
                     .child("UTF-8")
                     .child(if text.contains("\r\n") { "CRLF" } else { "LF" });
             }
