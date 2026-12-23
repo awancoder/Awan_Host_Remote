@@ -84,6 +84,35 @@ Perintah yang sering dipakai, disimpan di komputer Anda (teks biasa, jangan beri
 
 Katalog instalasi (Nginx, Docker Engine, Docker Compose, Git, Node.js, Redis, PostgreSQL) dan daftar seluruh paket terpasang yang dapat dicari, dengan install/uninstall melalui APT atau DNF beserta log proses.
 
+### MCP Server
+
+`awan-host-manager --mcp` menjalankan server [Model Context Protocol](https://modelcontextprotocol.io) lewat stdio, sehingga asisten AI dapat bekerja dengan host yang sudah Anda simpan. Tambahkan ke klien MCP Anda:
+
+```json
+{
+  "mcpServers": {
+    "awan-host-manager": { "command": "C:\\path\\to\\awan-host-manager.exe", "args": ["--mcp"] }
+  }
+}
+```
+
+Server ini masuk memakai login yang disimpan aplikasi dan hanya terhubung ke host yang key-nya sudah Anda percayai di sana. Password dan private key yang tersimpan tidak pernah dikirim ke klien, tetapi tool perintah dan file bisa menjangkau apa pun yang bisa dijangkau akun SSH, jadi sambungkan hanya asisten yang Anda percayai untuk itu. Di komputer Anda, `download_file` dan `db_backup` membuat file baru dan `upload_file` mengirim file lokal ke server.
+
+| Area | Tool |
+| ---- | ---- |
+| Host dan server | `list_hosts`, `get_server_summary`, `usage_history`, `disk_usage`, `exec_ssh_command`, `system_maintenance` |
+| File | `list_remote_dir`, `read_remote_file`, `write_remote_file`, `manage_remote_fs`, `download_file`, `upload_file` |
+| Service dan proses | `list_services`, `service_action`, `list_processes`, `kill_process` |
+| Log, jadwal, keamanan | `read_logs`, `list_schedules`, `manage_cron`, `security_audit`, `manage_ssh_key` |
+| Jaringan | `get_firewall_ports`, `open_tunnel`, `list_tunnels`, `close_tunnel` |
+| Docker | `docker_list`, `docker_action`, `docker_resources`, `docker_stats` |
+| Database | `db_browse`, `db_query`, `db_execute`, `db_backup` |
+| Aplikasi dan Git | `list_packages`, `caddy_list`, `caddy_read`, `caddy_save`, `caddy_delete`, `git_ssh`, `list_snippets` |
+
+Tool yang hanya membaca ditandai read-only, sehingga klien Anda bisa mengizinkannya tanpa ikut mengizinkan perubahan. `db_query` hanya menjalankan satu statement baca dalam sesi read-only; semua yang mengubah data lewat `db_execute`. Periksa apa yang akan dijalankan asisten sebelum menyetujui perubahan.
+
+Menambah atau menghapus host tersimpan dan setup mail Stalwart hanya ada di aplikasi.
+
 ### Pengaturan
 
 Tema terang/gelap, bahasa tampilan (**Indonesia / English**) dengan ikon bendera, serta tautan ke **Awan Apps** dan **Contribute**.
@@ -170,6 +199,7 @@ sudo apt install ./target/debian/awan-host-manager_*.deb
 | `src/system.rs`, `src/system_remote.py`   | Services, proses, port, log, jadwal, keamanan, dan pemakaian disk: pembacaan serta tindakan.     |
 | `src/app/`                                | UI halaman pengelolaan server, snippets, unduhan, dan impor host.                                 |
 | `src/snippets.rs`, `src/ssh_config.rs`    | Perintah tersimpan, dan pembacaan host dari konfigurasi klien OpenSSH.                            |
+| `src/mcp.rs`, `src/mcp/`                  | Server MCP (`--mcp`): JSON-RPC lewat stdio beserta tool-nya.                                     |
 | `src/remote_file.rs`                      | Baca/simpan file remote dengan pemeriksaan revisi dan penulisan atomik.                          |
 | `src/tab_text.rs`                         | Menampilkan tab sebagai spasi di File Editor dan mengembalikannya saat disimpan.                 |
 | `src/remote_directory.rs`, `.py`          | Daftar isi folder remote.                                                                        |

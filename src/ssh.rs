@@ -937,7 +937,7 @@ async fn stream_download(channel: &mut russh::Channel<client::Msg>, command: Str
 
 /// The command that streams `remote` to stdout: the file itself, or a folder
 /// as a compressed tar archive.
-fn download_command(remote: &str, folder: bool) -> Result<String> {
+pub(crate) fn download_command(remote: &str, folder: bool) -> Result<String> {
     use crate::i18n::tr;
     if !remote.starts_with('/') || remote.len() > 4096 || remote.chars().any(char::is_control) {
         bail!("{}", tr("Use an absolute Linux path without control characters.", "Gunakan path absolut Linux tanpa karakter kontrol."));

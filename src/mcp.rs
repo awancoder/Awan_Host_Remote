@@ -15,7 +15,12 @@ use tokio::time::timeout;
 
 use crate::model::Host;
 
+mod data;
+mod manage;
+
 const MAX_EXEC_BYTES: usize = 512 * 1024;
+/// Most items a list tool returns in one reply.
+const MAX_ITEMS: u64 = 1000;
 
 pub fn run() {
     let lang = crate::i18n::Language::load_saved().unwrap_or(crate::i18n::Language::English);
@@ -29,14 +34,21 @@ pub fn run() {
         }
     };
 
+    // Read on its own thread, so tunnels and keepalives run while this waits.
+    let (sender, mut lines) = tokio::sync::mpsc::channel::<String>(16);
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { break; };
+            if sender.blocking_send(line).is_err() { break; }
+        }
+    });
+
     runtime.block_on(async move {
         let mut pool = SshPool::default();
-        let stdin = io::stdin();
         let stdout = io::stdout();
         let mut out = io::BufWriter::new(stdout.lock());
 
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else { break; };
+        while let Some(line) = lines.recv().await {
             let trimmed = line.trim();
             if trimmed.is_empty() { continue; }
 
@@ -154,6 +166,7 @@ impl client::Handler for VerifiedHostHandler {
 #[derive(Default)]
 struct SshPool {
     sessions: HashMap<String, client::Handle<VerifiedHostHandler>>,
+    tunnels: manage::Tunnels,
 }
 
 impl SshPool {
@@ -290,20 +303,32 @@ fn tool_def(name: &str, description: &str, input_schema: Json) -> Json {
     ])
 }
 
+/// A tool that changes nothing, so a client may allow it without asking.
+fn read_tool(name: &str, description: &str, input_schema: Json) -> Json {
+    Json::obj(vec![
+        ("name", Json::str(name)),
+        ("description", Json::str(description)),
+        ("inputSchema", input_schema),
+        ("annotations", Json::obj(vec![("readOnlyHint", Json::Bool(true))])),
+    ])
+}
+
 fn tool_definitions() -> Json {
     let host_prop = prop_str("Saved host name or IP/hostname (from list_hosts)");
-    Json::Array(vec![
-        tool_def(
+    let mut tools = manage::tools(&host_prop);
+    tools.extend(data::tools(&host_prop));
+    tools.extend(vec![
+        read_tool(
             "list_hosts",
             "List all saved SSH hosts in Awan Host Manager (without exposing credentials).",
             schema(vec![], &[]),
         ),
-        tool_def(
+        read_tool(
             "get_server_summary",
             "Get live server summary (hostname, OS, kernel, CPU, RAM, swap, disks, uptime, updates, reboot status).",
             schema(vec![("host", host_prop.clone())], &["host"]),
         ),
-        tool_def(
+        read_tool(
             "get_firewall_ports",
             "List listening ports (TCP/UDP) and active UFW/firewalld rules on the server.",
             schema(vec![("host", host_prop.clone())], &["host"]),
@@ -320,7 +345,7 @@ fn tool_definitions() -> Json {
                 &["host", "command"],
             ),
         ),
-        tool_def(
+        read_tool(
             "list_remote_dir",
             "List files and folders in a remote directory.",
             schema(
@@ -333,7 +358,7 @@ fn tool_definitions() -> Json {
                 &["host", "path"],
             ),
         ),
-        tool_def(
+        read_tool(
             "read_remote_file",
             "Read a UTF-8 text file on the server (up to 1 MiB) and return its revision hash and contents.",
             schema(
@@ -373,19 +398,21 @@ fn tool_definitions() -> Json {
                 &["host", "action", "path"],
             ),
         ),
-        tool_def(
+        read_tool(
             "docker_list",
             "List all Docker containers and their states, images, ports, and Compose project labels.",
             schema(vec![("host", host_prop.clone())], &["host"]),
         ),
         tool_def(
             "docker_action",
-            "Control Docker containers, images, or volumes: logs, start, stop, restart, remove, exec, image_pull, image_remove, image_prune, volume_prune.",
+            "Control Docker: logs, start, stop, restart, remove, exec, image_pull, image_remove, image_prune, volume_create, volume_remove, volume_prune, network_create, build_cache_prune, compose_up, compose_down. Removing and pruning cannot be undone.",
             schema(
                 vec![
                     ("host", host_prop.clone()),
-                    ("action", prop_str("One of: logs, start, stop, restart, remove, exec, image_pull, image_remove, image_prune, volume_prune")),
-                    ("target", prop_str("Container name or image reference (not needed for prune)")),
+                    ("action", prop_str("One of: logs, start, stop, restart, remove, exec, image_pull, image_remove, image_prune, volume_create, volume_remove, volume_prune, network_create, build_cache_prune, compose_up, compose_down")),
+                    ("target", prop_str("Container, image, volume, network, or Compose project name (not needed for prune)")),
+                    ("service", prop_str("Only this service (for compose_up)")),
+                    ("working_dir", prop_str("Project folder, for a Compose project with no containers yet")),
                     ("command", prop_str("Shell command to run inside container (for exec)")),
                     ("tail", prop_int("Number of log lines (for logs, default 200)")),
                     ("all", prop_bool("Remove all unused images (for image_prune)")),
@@ -393,12 +420,12 @@ fn tool_definitions() -> Json {
                 &["host", "action"],
             ),
         ),
-        tool_def(
+        read_tool(
             "caddy_list",
             "Inspect Caddy status (installed, version, systemd status, Caddyfile import) and list /etc/caddy/sites/*.caddy files.",
             schema(vec![("host", host_prop.clone())], &["host"]),
         ),
-        tool_def(
+        read_tool(
             "caddy_read",
             "Read a Caddy site configuration file from /etc/caddy/sites/<filename>.",
             schema(
@@ -434,11 +461,15 @@ fn tool_definitions() -> Json {
         ),
         tool_def(
             "system_maintenance",
-            "Run server maintenance actions: update_system, os_upgrade, fix_packages, install_app, remove_package, firewall_allow, firewall_deny, firewall_reload, reboot, shutdown.",
+            "Run server maintenance actions: update_system, os_upgrade, fix_packages, install_app, remove_package, firewall_allow, firewall_deny, firewall_delete_rule, firewall_enable, firewall_disable, firewall_reload, fail2ban, auto_updates, git_clone, reboot, shutdown. Ask the user before anything that removes data or can cut off access; enabling a firewall with no rule for the SSH port locks everyone out.",
             schema(
                 vec![
                     ("host", host_prop),
-                    ("action", prop_str("One of: update_system, os_upgrade, fix_packages, install_app, remove_package, firewall_allow, firewall_deny, firewall_reload, reboot, shutdown")),
+                    ("action", prop_str("One of: update_system, os_upgrade, fix_packages, install_app, remove_package, firewall_allow, firewall_deny, firewall_delete_rule, firewall_enable, firewall_disable, firewall_reload, fail2ban, auto_updates, git_clone, reboot, shutdown")),
+                    ("rule_number", prop_int("UFW rule number for firewall_delete_rule (see get_firewall_ports)")),
+                    ("url", prop_str("SSH repository URL for git_clone")),
+                    ("parent", prop_str("Existing folder to clone into, for git_clone")),
+                    ("dir", prop_str("New folder name for git_clone (default: the repository name)")),
                     ("app", prop_str("App id for install_app: nginx, caddy, certbot, docker, compose, git, node, redis, postgres")),
                     ("package", prop_str("Package name for remove_package")),
                     ("engine", prop_str("Firewall engine: ufw or firewalld")),
@@ -448,7 +479,8 @@ fn tool_definitions() -> Json {
                 &["host", "action"],
             ),
         ),
-    ])
+    ]);
+    Json::Array(tools)
 }
 
 async fn call_tool(pool: &mut SshPool, name: &str, args: &Json) -> Result<String> {
@@ -701,12 +733,43 @@ async fn call_tool(pool: &mut SshPool, name: &str, args: &Json) -> Result<String
                         all: args.get("all").and_then(Json::as_bool).unwrap_or(false),
                     },
                     "volume_prune" => crate::docker::Action::VolumePrune,
+                    "volume_create" => crate::docker::Action::VolumeCreate(req_str(args, "target")?.to_owned()),
+                    "volume_remove" => crate::docker::Action::VolumeRemove(req_str(args, "target")?.to_owned()),
+                    "network_create" => crate::docker::Action::NetworkCreate(req_str(args, "target")?.to_owned()),
+                    "build_cache_prune" => crate::docker::Action::BuildCachePrune,
+                    "compose_up" | "compose_down" => {
+                        let name = req_str(args, "target")?;
+                        let (_, mut ch) = pool.open_channel(host).await?;
+                        let containers = timeout(Duration::from_secs(30), crate::docker::list(&mut ch))
+                            .await
+                            .context("Docker list timed out")??;
+                        let _ = ch.close().await;
+                        let project = containers
+                            .iter()
+                            .filter(|container| container.project == name)
+                            .find_map(|container| container.project())
+                            .or_else(|| {
+                                opt_str(args, "working_dir").map(|folder| crate::docker::Project {
+                                    name: name.to_owned(),
+                                    working_dir: folder.to_owned(),
+                                    config_files: Vec::new(),
+                                })
+                            })
+                            .with_context(|| format!("Compose project '{name}' has no containers; give 'working_dir'"))?;
+                        if action == "compose_up" {
+                            crate::docker::Action::ComposeUp { project, service: opt_str(args, "service").map(str::to_owned) }
+                        } else {
+                            crate::docker::Action::ComposeDown(project)
+                        }
+                    }
                     _ => bail!("Unknown docker_action: {action}"),
                 };
                 act.command()?
             };
             let (_, mut ch) = pool.open_channel(host).await?;
-            let (code, stdout, stderr) = run_exec(&mut ch, &command, Duration::from_secs(120)).await?;
+            // Pulling and building images can take far longer than the rest.
+            let secs = if matches!(action, "compose_up" | "image_pull") { 600 } else { 120 };
+            let (code, stdout, stderr) = run_exec(&mut ch, &command, Duration::from_secs(secs)).await?;
             let _ = ch.close().await;
             Ok(Json::obj(vec![
                 ("exit_code", code.map(|c| Json::Number(c as f64)).unwrap_or(Json::Null)),
@@ -842,6 +905,24 @@ async fn call_tool(pool: &mut SshPool, name: &str, args: &Json) -> Result<String
                     let engine = args.get("engine").and_then(Json::as_str).unwrap_or("ufw").to_owned();
                     crate::packages::Maintenance::Server(crate::live::Action::FirewallReload { engine })
                 }
+                "firewall_enable" | "firewall_disable" => {
+                    let engine = args.get("engine").and_then(Json::as_str).unwrap_or("ufw").to_owned();
+                    crate::packages::Maintenance::Server(crate::live::Action::FirewallToggle { engine, enable: action == "firewall_enable" })
+                }
+                "firewall_delete_rule" => {
+                    let number = args.get("rule_number").and_then(Json::as_u64).and_then(|n| u32::try_from(n).ok()).context("A valid 'rule_number' is required")?;
+                    crate::packages::Maintenance::Server(crate::live::Action::FirewallDeleteRule { number })
+                }
+                "fail2ban" => crate::packages::Maintenance::System(crate::system::Action::Fail2ban),
+                "auto_updates" => crate::packages::Maintenance::System(crate::system::Action::AutoUpdates),
+                "git_clone" => {
+                    let url = req_str(args, "url")?.to_owned();
+                    let dir = match opt_str(args, "dir") {
+                        Some(dir) => dir.to_owned(),
+                        None => crate::packages::git_repo_name(&url).context("Give 'dir' for the new folder")?,
+                    };
+                    crate::packages::Maintenance::GitClone { url, parent: req_str(args, "parent")?.to_owned(), dir }
+                }
                 "reboot" => crate::packages::Maintenance::Server(crate::live::Action::Power { reboot: true }),
                 "shutdown" => crate::packages::Maintenance::Server(crate::live::Action::Power { reboot: false }),
                 _ => bail!("Unknown system_maintenance action: {action}"),
@@ -858,7 +939,11 @@ async fn call_tool(pool: &mut SshPool, name: &str, args: &Json) -> Result<String
             ])
             .encode())
         }
-        _ => bail!("Unknown tool: {name}"),
+        _ => {
+            if let Some(reply) = manage::call(pool, name, args).await? { return Ok(reply.encode()); }
+            if let Some(reply) = data::call(pool, name, args).await? { return Ok(reply.encode()); }
+            bail!("Unknown tool: {name}")
+        }
     }
 }
 
@@ -867,6 +952,43 @@ fn req_str<'a>(args: &'a Json, key: &str) -> Result<&'a str> {
         .and_then(Json::as_str)
         .filter(|s| !s.is_empty())
         .with_context(|| format!("Missing required string parameter '{key}'"))
+}
+
+fn opt_str<'a>(args: &'a Json, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Json::as_str).filter(|s| !s.is_empty())
+}
+
+fn flag(args: &Json, key: &str) -> bool {
+    args.get(key).and_then(Json::as_bool).unwrap_or(false)
+}
+
+fn number(value: u64) -> Json {
+    Json::Number(value as f64)
+}
+
+/// The `limit` argument, kept within what one reply should hold.
+fn limit(args: &Json, default: u64) -> usize {
+    args.get("limit").and_then(Json::as_u64).unwrap_or(default).clamp(1, MAX_ITEMS) as usize
+}
+
+/// Whether any field contains the `filter` argument; no filter matches all.
+fn matches_filter(args: &Json, fields: &[&str]) -> bool {
+    let Some(filter) = opt_str(args, "filter") else { return true; };
+    let filter = filter.to_lowercase();
+    fields.iter().any(|field| field.to_lowercase().contains(&filter))
+}
+
+/// Runs a prepared command on the host and reports how it ended.
+async fn exec_json(pool: &mut SshPool, args: &Json, title: &str, command: &str, secs: u64) -> Result<Json> {
+    let (_, mut channel) = pool.open_channel(req_str(args, "host")?).await?;
+    let (code, stdout, stderr) = run_exec(&mut channel, command, Duration::from_secs(secs)).await?;
+    let _ = channel.close().await;
+    Ok(Json::obj(vec![
+        ("action", Json::str(title)),
+        ("exit_code", code.map_or(Json::Null, |code| number(code.into()))),
+        ("stdout", Json::String(stdout)),
+        ("stderr", Json::String(stderr)),
+    ]))
 }
 
 fn report_to_json(report: &crate::live::Report) -> Json {

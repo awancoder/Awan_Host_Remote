@@ -84,6 +84,35 @@ Commands you use often, saved on your computer (plain text, no secrets) and run 
 
 Preconfigured installation catalog (Nginx, Docker Engine, Docker Compose, Git, Node.js, Redis, PostgreSQL) and searchable installed packages inventory, with install/uninstall via APT or DNF and live execution logs.
 
+### MCP Server
+
+`awan-host-manager --mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio, so an AI assistant can work with your saved hosts. Add it to your MCP client:
+
+```json
+{
+  "mcpServers": {
+    "awan-host-manager": { "command": "C:\\path\\to\\awan-host-manager.exe", "args": ["--mcp"] }
+  }
+}
+```
+
+It signs in with the logins saved by the app and only connects to hosts whose key you have already trusted there. The saved passwords and private keys are never sent to the client, but the command and file tools can reach whatever the SSH account can reach, so connect only an assistant you trust with that. On your computer, `download_file` and `db_backup` write new files and `upload_file` sends a local file to the server.
+
+| Area | Tools |
+| ---- | ----- |
+| Hosts and server | `list_hosts`, `get_server_summary`, `usage_history`, `disk_usage`, `exec_ssh_command`, `system_maintenance` |
+| Files | `list_remote_dir`, `read_remote_file`, `write_remote_file`, `manage_remote_fs`, `download_file`, `upload_file` |
+| Services and processes | `list_services`, `service_action`, `list_processes`, `kill_process` |
+| Logs, schedules, security | `read_logs`, `list_schedules`, `manage_cron`, `security_audit`, `manage_ssh_key` |
+| Network | `get_firewall_ports`, `open_tunnel`, `list_tunnels`, `close_tunnel` |
+| Docker | `docker_list`, `docker_action`, `docker_resources`, `docker_stats` |
+| Databases | `db_browse`, `db_query`, `db_execute`, `db_backup` |
+| Applications and Git | `list_packages`, `caddy_list`, `caddy_read`, `caddy_save`, `caddy_delete`, `git_ssh`, `list_snippets` |
+
+Tools that only read are marked as read-only, so your client can allow them without also allowing changes. `db_query` runs a single reading statement in a read-only session; anything that writes goes through `db_execute`. Review what the assistant asks to run before approving changes.
+
+Adding or removing saved hosts and the Stalwart mail setup are only in the app.
+
 ### Settings
 
 Dark/light theme toggle, interface language switcher (**English / Indonesia**) with native country flag icons, and direct quick links to **Awan Apps** and **Contribute**.
@@ -170,6 +199,7 @@ sudo apt install ./target/debian/awan-host-manager_*.deb
 | `src/system.rs`, `src/system_remote.py`   | Services, processes, ports, logs, schedules, security, and disk usage: reads and actions.       |
 | `src/app/`                                | UI of the server management pages, snippets, downloads, and host import.                        |
 | `src/snippets.rs`, `src/ssh_config.rs`    | Saved commands, and reading hosts from the OpenSSH client config.                                |
+| `src/mcp.rs`, `src/mcp/`                  | MCP server (`--mcp`): JSON-RPC over stdio and the tools it offers.                               |
 | `src/remote_file.rs`                      | Remote file read/write with revision tracking and atomic writes.                                 |
 | `src/tab_text.rs`                         | Shows tabs as spaces in the File Editor and puts them back on save.                              |
 | `src/remote_directory.rs`, `.py`          | Remote folder directory listing helper.                                                          |

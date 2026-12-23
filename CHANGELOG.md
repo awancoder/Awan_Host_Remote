@@ -2,6 +2,22 @@
 
 Notes for versions before 0.1.4 are on the [releases page](https://github.com/awancoder/Awan_Host_Remote/releases).
 
+## [0.1.6] - 2026-12-23
+
+### Added
+- The MCP server now covers the app's features: services, processes, logs, cron and timers, security checks and SSH keys, disk usage and usage history, installed packages, the Database Browser (browse, query, change, back up), Docker images, volumes, stats, Compose and build cache, file upload and download, Git SSH setup, SSH tunnels, and saved snippets.
+- Read-only MCP tools are marked as such. `db_query` only reads; `db_execute` is the separate tool for changes.
+
+### Changed
+- `system_maintenance` can also set up Fail2ban and automatic updates, switch the firewall on or off, delete a UFW rule, and clone a Git repository.
+- `docker_action` can also create and remove volumes, create networks, prune the build cache, and bring Compose projects up or down.
+
+### Known issues
+- The new MCP tools are type-checked but have not yet been run against a live server.
+- On PostgreSQL, `db_query` blocks data changes, but administrative functions such as `pg_terminate_backend` can still be called from a `SELECT` when the database account is a superuser.
+
+Restart your MCP client after updating, so it picks up the new tools.
+
 ## [0.1.5] - 2026-12-23
 
 ### Fixed
